@@ -1,4 +1,5 @@
 /bazel-*
+/integration/downstream/bazel-*
 .lake/
 .bazelbsp/
 .bazelrc.user

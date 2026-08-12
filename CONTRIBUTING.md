@@ -23,6 +23,14 @@ bazel build //...
 bazel test //...
 ```
 
+Changes to module metadata, toolchain ownership, public Bazel labels, or the
+import facade must also pass the separately rooted consumer fixture (excluded
+from the parent workspace by `.bazelignore`):
+
+```sh
+(cd integration/downstream && bazel test //... --lockfile_mode=error)
+```
+
 Lake provides the editor project model and useful local feedback:
 
 ```sh
@@ -41,6 +49,7 @@ explicitly and review the resulting diff:
 bazel mod graph --lockfile_mode=update
 bazel build //... --lockfile_mode=error
 bazel test //... --lockfile_mode=error
+(cd integration/downstream && bazel mod graph --lockfile_mode=error)
 ```
 
 ## Change guidelines

@@ -32,7 +32,12 @@ Run these checks before handing off a change:
 bazel build //...
 bazel test //...
 lake build lentil_test config_test
+(cd integration/downstream && bazel test //... --lockfile_mode=error)
 ```
+
+The downstream fixture is a separate Bazel root and is intentionally excluded
+from the parent workspace. Run it for changes to module metadata, toolchain
+ownership, public Bazel labels, or the `Lentil` import facade.
 
 When `MODULE.bazel`, a module dependency, or a toolchain pin changes, refresh
 and verify the lockfile explicitly:
