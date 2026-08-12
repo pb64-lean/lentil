@@ -21,12 +21,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   generated `Has` accessors for context values.
 - Deterministic standard Lean priorities, ambiguity and dependency-cycle
   diagnostics, `validate_beans`, and `#bean_graph` registry inspection.
+- Declaration-order-independent context planning and consistent rejection of
+  unregistered dependencies that cannot participate in generated plans.
 - The independent `Config.Config` environment-decoding package, including
   `FromEnv` derivation, nested structures, structure defaults, optional and
   collection fields, accumulated validation errors, and extensible `EnvValue`
   parsing.
 - Built-in environment value parsers for strings, natural numbers, integers,
-  booleans, file paths, arrays, and lists.
+  booleans, file paths, arrays, and lists, with raw values omitted from built-in
+  parse errors.
 - `@[lentil_config "PREFIX_"]` integration that derives environment decoding,
   defines the structure's exact environment prefix, and registers an
   effectful configuration bean under Lentil's normal priority rules.

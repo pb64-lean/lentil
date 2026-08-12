@@ -327,9 +327,7 @@ private partial def validateType (infos : Array BeanInfo) (ty : Expr)
   if let some info ← selectProvider infos ty then
     for dep in info.deps do validateType infos dep (path.push ty)
   else
-    let goal := beanType ty
-    try let _ ← synthInstance goal
-    catch _ => throwError "[lentil] no bean provides {ty}; add `@[lentil]` or import its module"
+    throwError "[lentil] no registered bean provides {ty}; add `@[lentil]` or import its module"
 
 private def validateAll : CommandElabM Unit := liftTermElabM do
   let infos := beanExt.getState (← getEnv)
