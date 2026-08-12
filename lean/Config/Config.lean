@@ -4,8 +4,18 @@ public import Lean
 
 public section
 
+/-!
+# Environment-backed configuration
+
+`EnvConfig` derives structure loaders from environment variables. Field names
+are converted to `SCREAMING_SNAKE_CASE`, structure defaults are used when a
+variable is absent, and independent field errors accumulate before loading
+fails. This module is standalone and does not depend on Lentil.
+-/
+
 namespace EnvConfig
 
+/-- A value or an ordered collection of independent validation errors. -/
 inductive Validated (α : Type) where
   | ok (value : α)
   | errors (messages : Array String)
@@ -33,10 +43,12 @@ def toIO : Validated α → IO α
 
 end Validated
 
+/-- Remove leading and trailing Unicode whitespace. -/
 def trimWS (s : String) : String :=
   let cs := s.toList.dropWhile Char.isWhitespace
   (cs.reverse.dropWhile Char.isWhitespace).reverse.foldl (·.push ·) ""
 
+/-- Parse one environment-variable value as `α`. -/
 class EnvValue (α : Type) where
   parse : String → Except String α
 
@@ -46,18 +58,18 @@ instance : EnvValue String where
 instance : EnvValue Nat where
   parse s := match (trimWS s).toNat? with
     | some n => .ok n
-    | none => .error s!"expected a natural number, got {repr s}"
+    | none => .error "expected a natural number"
 
 instance : EnvValue Int where
   parse s := match (trimWS s).toInt? with
     | some n => .ok n
-    | none => .error s!"expected an integer, got {repr s}"
+    | none => .error "expected an integer"
 
 instance : EnvValue Bool where
   parse s := match (trimWS s).map Char.toLower with
     | "true" | "1" | "yes" | "on" => .ok true
     | "false" | "0" | "no" | "off" => .ok false
-    | _ => .error s!"expected a boolean, got {repr s}"
+    | _ => .error "expected a boolean"
 
 instance : EnvValue System.FilePath where
   parse s := .ok ⟨s⟩
@@ -69,6 +81,7 @@ instance [EnvValue α] : EnvValue (Array α) where
 instance [EnvValue α] : EnvValue (List α) where
   parse s := return (← EnvValue.parse (α := Array α) s).toList
 
+/-- Read and parse `key`, returning `none` when the variable is absent. -/
 def readValue [EnvValue α] (key : String) : IO (Option (Validated α)) := do
   match ← IO.getEnv key with
   | none => return none
@@ -77,12 +90,15 @@ def readValue [EnvValue α] (key : String) : IO (Option (Validated α)) := do
     | .ok a => return some (.ok a)
     | .error msg => return some (.errors #[s!"{key}: {msg}"])
 
+/-- Load `α` from variables beneath a caller-supplied prefix. -/
 class FromEnv (α : Type) where
   ofEnv : (pfx : String) → IO (Validated α)
 
+/-- The default environment prefix used to load `α`. -/
 class EnvPrefix (α : Type) where
   envPrefix : String
 
+/-- Read a structure field, with optional structure-default behavior. -/
 class EnvField (α : Type) where
   read : (key : String) → IO (Validated α)
   readWithDefault : (key : String) → (dflt : α) → IO (Validated α)
@@ -116,12 +132,15 @@ instance (priority := 900) [FromEnv α] : EnvField α where
     | .ok a => return .ok a
     | .errors _ => return .ok dflt
 
+/-- Load `α` using its `EnvPrefix`, throwing one aggregated `IO.Error`. -/
 def loadConfig (α : Type) [FromEnv α] [EnvPrefix α] : IO α := do
   (← FromEnv.ofEnv (α := α) (EnvPrefix.envPrefix (α := α))).toIO
 
+/-- Load `α` with an explicit prefix, throwing one aggregated `IO.Error`. -/
 def loadConfigWith (α : Type) [FromEnv α] (pfx : String) : IO α := do
   (← FromEnv.ofEnv (α := α) pfx).toIO
 
+/-- Load `α` using its `EnvPrefix` while returning validation errors as data. -/
 def tryLoadConfig (α : Type) [FromEnv α] [EnvPrefix α] :
     IO (Except (Array String) α) := do
   match ← FromEnv.ofEnv (α := α) (EnvPrefix.envPrefix (α := α)) with
@@ -131,6 +150,7 @@ def tryLoadConfig (α : Type) [FromEnv α] [EnvPrefix α] :
 section Deriving
 open Lean Elab Command Term Meta PrettyPrinter
 
+/-- Convert a Lean field name to its environment-variable segment. -/
 def screamingSnake (s : String) : String := Id.run do
   let mut out := ""
   let mut prevLower := false

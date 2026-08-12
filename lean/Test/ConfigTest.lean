@@ -112,10 +112,10 @@ def testAccumulatedErrors : IO Unit := do
   | .ok _ => throw (IO.userError "broken config unexpectedly loaded")
   | .error errors =>
     expectEq errors.toList [
-      "BROKEN_COUNT: expected a natural number, got \"many\"",
-      "BROKEN_ENABLED: expected a boolean, got \"perhaps\"",
+      "BROKEN_COUNT: expected a natural number",
+      "BROKEN_ENABLED: expected a boolean",
       "BROKEN_NAME: required variable is not set",
-      "BROKEN_BACKUP_PORT: expected a natural number, got \"-1\"",
+      "BROKEN_BACKUP_PORT: expected a natural number",
     ] "accumulated errors"
 
 structure RequiredConfig where

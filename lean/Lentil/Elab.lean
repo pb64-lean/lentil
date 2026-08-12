@@ -22,8 +22,7 @@ private def lowerFirst (s : String) : String :=
   | [] => "bean"
   | c :: cs => (String.singleton c.toLower) ++ String.ofList cs
 
-/-- The construction strategy attached to a registered bean. -/
-inductive BeanKind where
+private inductive BeanKind where
   | factory
   | component
   | configuration (envPrefix : String)
@@ -33,8 +32,7 @@ private def BeanKind.isComponent : BeanKind → Bool
   | .component => true
   | _ => false
 
-/-- Compile-time metadata persisted through module imports. -/
-structure BeanInfo where
+private structure BeanInfo where
   source : Name
   recipe : Name
   inst : Name
@@ -46,7 +44,7 @@ structure BeanInfo where
   priority : Nat
   deriving Inhabited
 
-initialize beanExt : SimplePersistentEnvExtension BeanInfo (Array BeanInfo) ←
+private initialize beanExt : SimplePersistentEnvExtension BeanInfo (Array BeanInfo) ←
   registerSimplePersistentEnvExtension {
     name := `Lentil.beanExt
     addEntryFn := Array.push
