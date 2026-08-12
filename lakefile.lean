@@ -10,6 +10,7 @@ package «lentil» where
   version := v!"0.1.0"
   description := "Compile-time dependency injection for Lean 4"
   keywords := #["dependency-injection", "metaprogramming", "bazel"]
+  leanOptions := #[⟨`experimental.module, true⟩]
 
 @[default_target]
 lean_lib «Lentil» where
@@ -19,3 +20,11 @@ lean_lib «Lentil» where
 lean_exe «lentil_test» where
   srcDir := "lean"
   root := `Test.LentilTest
+
+lean_lib «Config» where
+  srcDir := "lean"
+  roots := #[`Config.Config]
+
+lean_exe «config_test» where
+  srcDir := "lean"
+  root := `Config.ConfigTest
