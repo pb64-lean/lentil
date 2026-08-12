@@ -1,4 +1,4 @@
-load("@rules_lean//lean:defs.bzl", "lean_library")
+load("@rules_lean//lean:defs.bzl", "lean_library", "lean_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -7,4 +7,12 @@ lean_library(
     srcs = ["Lentil.lean"],
     strip_module_prefix = "lean",
     deps = ["//lean/Lentil:core"],
+)
+
+lean_test(
+    name = "lentil_test",
+    srcs = ["LentilTest.lean"],
+    size = "small",
+    strip_module_prefix = "lean",
+    deps = [":lentil"],
 )

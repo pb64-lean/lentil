@@ -19,7 +19,7 @@ lean_lib «Lentil» where
 
 lean_exe «lentil_test» where
   srcDir := "lean"
-  root := `Test.LentilTest
+  root := `LentilTest
 
 lean_lib «Config» where
   srcDir := "lean"
