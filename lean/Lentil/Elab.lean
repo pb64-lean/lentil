@@ -354,13 +354,26 @@ private def uniqueFieldNames (infos : Array BeanInfo) : Array Name := Id.run do
     out := out.push <| if count == 0 then base else base.appendAfter s!"_{count + 1}"
   return out
 
+private partial def orderProvider (infos : Array BeanInfo) (ty : Expr)
+    (out : Array BeanInfo := #[]) : MetaM (Array BeanInfo) := do
+  if ← out.anyM fun info => sameType info.provides ty then return out
+  let some info ← selectProvider infos ty
+    | throwError "[lentil] generated contexts require a registered bean for {ty}"
+  let mut ordered := out
+  for dep in info.deps do ordered ← orderProvider infos dep ordered
+  pure <| ordered.push info
+
 syntax (name := makeContextCmd) "make_context" ident : command
 
 elab "make_context" ctx:ident : command => do
       validateAll
       let infos := beanExt.getState (← getEnv)
-      let selected ← liftTermElabM <| infos.filterM fun info => do
+      let winners ← liftTermElabM <| infos.filterM fun info => do
         return (← selectProvider infos info.provides).any (·.inst == info.inst)
+      let selected ← liftTermElabM do
+        let mut ordered := #[]
+        for winner in winners do ordered ← orderProvider infos winner.provides ordered
+        pure ordered
       let fields := uniqueFieldNames selected
       let types ← liftTermElabM <| selected.mapM fun i => PrettyPrinter.delab i.provides
       let fieldIds := fields.map mkIdent

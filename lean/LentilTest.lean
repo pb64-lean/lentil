@@ -17,10 +17,14 @@ structure NumericPriority where value : Nat
 
 structure LeftBranch where shared : IO.Ref Nat
 structure RightBranch where shared : IO.Ref Nat
+structure LateDependency where value : Nat
+structure EarlyConsumer where dependency : LateDependency
 
 @[lentil] def shared : IO (IO.Ref Nat) := IO.mkRef 0
 @[lentil] def leftBranch (ref : IO.Ref Nat) : LeftBranch := ⟨ref⟩
 @[lentil] def rightBranch (ref : IO.Ref Nat) : RightBranch := ⟨ref⟩
+@[lentil] def earlyConsumer (dependency : LateDependency) : EarlyConsumer := ⟨dependency⟩
+@[lentil] def lateDependency : LateDependency := ⟨123⟩
 
 @[lentil]
 structure Service where
@@ -62,6 +66,8 @@ def main : IO Unit := do
   let derivedDefault ← Bean.make (α := DerivedDefault)
   unless derivedDefault.config.value == 99 && derivedDefault.mirror.value == 99 do
     throw <| IO.userError "Bean.make did not instantiate a dependent structure default"
+  unless ctx.earlyConsumer.dependency.value == 123 do
+    throw <| IO.userError "context construction depended on registration order"
   unless ctx.foobarConfig.qux == "from-environment" do
     throw <| IO.userError "configuration bean did not read its environment"
   unless ctx.foobarConfig.baz == 8 && ctx.foobarConfig.maxRetries == 3 do
