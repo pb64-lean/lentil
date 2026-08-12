@@ -6,16 +6,16 @@ lean_library(
     name = "lentil",
     srcs = [
         "Lentil.lean",
-        "Lentil/Basic.lean",
+        "Lentil/Core.lean",
+        "Lentil/Elab.lean",
     ],
     strip_module_prefix = "lean",
 )
 
 lean_test(
     name = "lentil_test",
-    srcs = ["LentilTest.lean"],
+    srcs = ["Test/LentilTest.lean"],
     size = "small",
     strip_module_prefix = "lean",
     deps = [":lentil"],
 )
-

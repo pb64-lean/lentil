@@ -1,2 +1,2 @@
-import Lentil.Basic
-
+import Lentil.Core
+import Lentil.Elab
