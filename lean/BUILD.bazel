@@ -12,7 +12,11 @@ lean_library(
 lean_test(
     name = "lentil_test",
     srcs = ["LentilTest.lean"],
+    env = {"FOOBAR_QUX": "from-environment"},
     size = "small",
     strip_module_prefix = "lean",
-    deps = [":lentil"],
+    deps = [
+        ":lentil",
+        "//lean/Config:config",
+    ],
 )

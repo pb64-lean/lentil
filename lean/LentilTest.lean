@@ -1,6 +1,8 @@
 import Lentil
+import Config.Config
 
 open Lentil
+open EnvConfig
 
 structure Config where value : Nat
 structure Repo where config : Config
@@ -23,11 +25,30 @@ structure Service where
   repo : Repo
   label : String := "lentil"
 
+@[lentil_config "FOOBAR_"]
+structure FoobarConfig where
+  baz : Nat := 8
+  qux : String
+  maxRetries : Nat := 3
+
+#synth FromEnv FoobarConfig
+#synth EnvPrefix FoobarConfig
+#synth Bean FoobarConfig
+
+/-! Configuration beans participate in the same priority rules as other beans. -/
+@[lentil_config "high" 1200]
+structure PriorityConfig where
+  value : Nat := 11
+
+@[lentil 1300]
+def priorityOverride : PriorityConfig := ⟨99⟩
+
 validate_beans
 make_context TestContext
 
 #synth Bean Service
 #synth Has TestContext Service
+#synth Has TestContext FoobarConfig
 
 def main : IO Unit := do
   let ctx ← TestContext.build
@@ -38,6 +59,21 @@ def main : IO Unit := do
   let service ← wire Service
   unless service.repo.config.value == 99 do
     throw <| IO.userError "wire failed"
+  unless ctx.foobarConfig.qux == "from-environment" do
+    throw <| IO.userError "configuration bean did not read its environment"
+  unless ctx.foobarConfig.baz == 8 && ctx.foobarConfig.maxRetries == 3 do
+    throw <| IO.userError "configuration bean did not preserve structure defaults"
+  let loaded ← loadConfig FoobarConfig
+  unless loaded.qux == "from-environment" do
+    throw <| IO.userError "generated EnvPrefix instance did not support loadConfig"
+  let direct ← Bean.make (α := FoobarConfig)
+  unless direct.qux == "from-environment" do
+    throw <| IO.userError "configuration Bean.make failed"
+  unless EnvPrefix.envPrefix (α := PriorityConfig) == "high" do
+    throw <| IO.userError "configuration prefix was not preserved literally"
+  let priorityConfig ← wire PriorityConfig
+  unless priorityConfig.value == 99 do
+    throw <| IO.userError "configuration bean did not follow Lentil priority rules"
   ctx.leftBranch.shared.set 73
   unless (← ctx.rightBranch.shared.get) == 73 do
     throw <| IO.userError "the application context did not share a diamond dependency"

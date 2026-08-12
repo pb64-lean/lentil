@@ -9,4 +9,5 @@ lean_library(
         "Elab.lean",
     ],
     strip_module_prefix = "lean",
+    deps = ["//lean/Config:config"],
 )

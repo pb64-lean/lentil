@@ -1,20 +1,40 @@
 import Lean
+import Config.Config
 import Lentil.Core
 
 open Lean Elab Command Meta
 
 namespace Lentil
 
+syntax (name := lentil_config) "lentil_config" ppSpace str
+  (ppSpace prio)? : attr
+
+private def lowerFirst (s : String) : String :=
+  match s.toList with
+  | [] => "bean"
+  | c :: cs => (String.singleton c.toLower) ++ String.ofList cs
+
 /-- Compile-time metadata persisted through module imports. -/
+inductive BeanKind where
+  | factory
+  | component
+  | configuration (envPrefix : String)
+  deriving Inhabited
+
+private def BeanKind.isComponent : BeanKind → Bool
+  | .component => true
+  | _ => false
+
 structure BeanInfo where
-  decl : Name
+  source : Name
+  recipe : Name
   inst : Name
+  kind : BeanKind
   provides : Expr
   deps : Array Expr
   depNames : Array Name
   effectful : Bool
   priority : Nat
-  component : Bool
   deriving Inhabited
 
 initialize beanExt : SimplePersistentEnvExtension BeanInfo (Array BeanInfo) ←
@@ -44,6 +64,14 @@ private def parsePriority (stx : Syntax) : Nat :=
   if atoms.contains "high" then 2000
   else
     (atoms.findSome? fun s => s.toNat?).getD 1000
+
+private def parseConfigArgs (stx : Syntax) : AttrM (String × Nat) := do
+  let `(attr| lentil_config $envPrefix:str $[$priority?]?) := stx
+    | throwError "[lentil_config] expected a prefix string and optional priority"
+  let priority ← match priority? with
+    | some priority => Lean.liftCommandElabM <| Lean.Elab.liftMacroM <| evalPrio priority
+    | none => pure (eval_prio default)
+  pure (envPrefix.getString, priority)
 
 private structure Recipe where
   decl : Name
@@ -132,8 +160,12 @@ private def mkRecipeValue (r : Recipe) (pass depValues : Array Expr) : MetaM Exp
   else
     pure <| mkAppN (mkConst r.decl) (pass ++ depValues)
 
-private def generateInstance (r : Recipe) (prio : Nat) : MetaM Name := do
-  let instName := `Lentil |>.append (.str .anonymous s!"instBean_{r.decl.toString.replace "." "_"}")
+private def generatedName (stem : String) (decl : Name) : Name :=
+  `Lentil |>.append (.str .anonymous s!"{stem}_{decl.toString.replace "." "_"}")
+
+private def generateInstance (origin : Name) (r : Recipe) (prio : Nat)
+    (compileInstance := false) : MetaM Name := do
+  let instName := generatedName "instBean" origin
   let rec addPass (i : Nat) (passVals : Array Expr) (k : Array Expr → MetaM Expr) : MetaM Expr := do
     if h : i < r.passThrough.size then
       let (n, bi, ty) := r.passThrough[i]
@@ -159,13 +191,28 @@ private def generateInstance (r : Recipe) (prio : Nat) : MetaM Name := do
       let beanValue := mkApp2 (mkConst ``beanOfAction) r.provides action
       let value ← mkLambdaFVars (passVals ++ depInsts) beanValue
       let type ← mkForallFVars (passVals ++ depInsts) (beanType r.provides)
-      addDecl <| .defnDecl {
+      let declaration : Declaration := .defnDecl {
         name := instName, levelParams := [], type, value
         hints := .regular 0, safety := .safe
       }
+      if compileInstance then addAndCompile declaration else addDecl declaration
       registerInstance instName .global prio
       pure beanValue
   pure instName
+
+private def registerRecipe (source : Name) (r : Recipe) (kind : BeanKind) (prio : Nat)
+    (compileInstance := false) : MetaM BeanInfo := do
+  let inst ← generateInstance source r prio compileInstance
+  pure {
+    source, recipe := r.decl, inst, kind, provides := r.provides,
+    deps := r.deps, depNames := r.depNames,
+    effectful := r.effectful, priority := prio
+  }
+
+private def ensureUnregistered (source : Name) : CoreM Unit := do
+  let infos := beanExt.getState (← getEnv)
+  if infos.any (·.source == source) then
+    throwError "[lentil] `{source}` is already registered; use exactly one of `@[lentil]` and `@[lentil_config \"...\"]`"
 
 initialize registerBuiltinAttribute {
   name := `lentil
@@ -173,16 +220,75 @@ initialize registerBuiltinAttribute {
   applicationTime := .afterTypeChecking
   add := fun decl stx kind => do
     unless kind == .global do throwError "[lentil] only global registration is supported"
+    ensureUnregistered decl
     let prio := parsePriority stx
     let info ← MetaM.run' do
       let recipe ← analyzeRecipe decl
-      let inst ← generateInstance recipe prio
-      let info : BeanInfo := {
-        decl := recipe.decl, inst, provides := recipe.provides,
-        deps := recipe.deps, depNames := recipe.depNames,
-        effectful := recipe.effectful, priority := prio, component := recipe.component
+      let kind := if recipe.component then BeanKind.component else BeanKind.factory
+      registerRecipe decl recipe kind prio
+    modifyEnv fun env => beanExt.addEntry env info
+}
+
+private def generateEnvPrefixInstance (decl : Name) (ty : Expr) (envPrefix : String) : MetaM Name := do
+  let instName := generatedName "instEnvPrefix" decl
+  let instType := mkApp (mkConst ``EnvConfig.EnvPrefix) ty
+  let value := mkApp2 (mkConst ``EnvConfig.EnvPrefix.mk) ty (toExpr envPrefix)
+  addAndCompile <| .defnDecl {
+    name := instName, levelParams := [], type := instType, value
+    hints := .regular 0, safety := .safe
+  }
+  registerInstance instName .global 1000
+  pure instName
+
+private def generateConfigFactory (decl : Name) (ty fromEnv : Expr)
+    (envPrefix : String) : MetaM Name := do
+  let factoryName := generatedName "configBean" decl
+  let value := mkAppN (mkConst ``EnvConfig.loadConfigWith) #[ty, fromEnv, toExpr envPrefix]
+  addAndCompile <| .defnDecl {
+    name := factoryName, levelParams := [], type := ioType ty, value
+    hints := .regular 0, safety := .safe
+  }
+  pure factoryName
+
+initialize registerBuiltinAttribute {
+  name := `lentil_config
+  descr := "load a structure from environment variables and register it as a Lentil bean"
+  applicationTime := .afterTypeChecking
+  add := fun decl stx kind => do
+    unless kind == .global do
+      throwError "[lentil_config] only global registration is supported"
+    ensureUnregistered decl
+    let (envPrefix, prio) ← parseConfigArgs stx
+    MetaM.run' do
+      let env ← getEnv
+      unless isStructure env decl do
+        throwError "[lentil_config] `{decl}` must be a structure"
+      let iv ← getConstInfoInduct decl
+      unless iv.levelParams.isEmpty && iv.numParams == 0 do
+        throwError "[lentil_config] parameterized structures are not supported"
+      for field in getStructureFields env decl do
+        if (isSubobjectField? env decl field).isSome then
+          throwError "[lentil_config] structures using `extends` are not supported"
+    Lean.liftCommandElabM <|
+      Lean.Elab.applyDerivingHandlers ``EnvConfig.FromEnv #[decl]
+    let info ← MetaM.run' do
+      let ty := mkConst decl
+      let fromEnvType := mkApp (mkConst ``EnvConfig.FromEnv) ty
+      let fromEnv ← synthInstance fromEnvType
+      let envPrefixType := mkApp (mkConst ``EnvConfig.EnvPrefix) ty
+      let hasEnvPrefix ← try
+        let _ ← synthInstance envPrefixType
+        pure true
+      catch _ => pure false
+      if hasEnvPrefix then
+        throwError "[lentil_config] `EnvConfig.EnvPrefix {decl}` is already defined; keep the prefix only in `@[lentil_config \"...\"]`"
+      let _ ← generateEnvPrefixInstance decl ty envPrefix
+      let factory ← generateConfigFactory decl ty fromEnv envPrefix
+      let recipe : Recipe := {
+        decl := factory, provides := ty, deps := #[], depNames := #[],
+        passThrough := #[], effectful := true, component := false
       }
-      pure info
+      registerRecipe decl recipe (.configuration envPrefix) prio true
     modifyEnv fun env => beanExt.addEntry env info
 }
 
@@ -197,7 +303,7 @@ private def selectProvider (infos : Array BeanInfo) (ty : Expr) : MetaM (Option 
   let maxPrio := candidates.foldl (fun n i => max n i.priority) 0
   let winners := candidates.filter (·.priority == maxPrio)
   if winners.size != 1 then
-    throwError "[lentil] ambiguous bean for {ty}: {winners.map (·.decl)} all have priority {maxPrio}"
+    throwError "[lentil] ambiguous bean for {ty}: {winners.map (·.source)} all have priority {maxPrio}"
   pure winners[0]?
 
 private partial def validateType (infos : Array BeanInfo) (ty : Expr)
@@ -219,11 +325,10 @@ syntax (name := validateBeansCmd) "validate_beans" : command
 elab_rules : command
   | `(validate_beans) => validateAll
 
-private def lowerFirst (s : String) : String :=
-  match s.toList with | [] => "bean" | c :: cs => (String.singleton c.toLower) ++ String.ofList cs
-
 private def fieldBase (info : BeanInfo) : Name :=
-  Name.mkSimple <| if info.component then lowerFirst info.provides.constName!.getString! else info.decl.getString!
+  Name.mkSimple <| match info.kind with
+    | .factory => info.source.getString!
+    | .component | .configuration _ => lowerFirst info.provides.constName!.getString!
 
 private def uniqueFieldNames (infos : Array BeanInfo) : Array Name := Id.run do
   let mut used : Std.HashMap Name Nat := {}
@@ -256,11 +361,11 @@ elab "make_context" ctx:ident : command => do
           let j := j?.getD selected.size
           unless j < fieldIds.size do throwError "[lentil] internal dependency planning error"
           depTerms := depTerms.push fieldIds[j]!
-        if info.component then
+        if info.kind.isComponent then
           let names := info.depNames.map mkIdent
           apps := apps.push (← `({ $[$names:ident := $depTerms:term],* }))
         else
-          let recipe := mkCIdent info.decl
+          let recipe := mkCIdent info.recipe
           apps := apps.push (← `($recipe:ident $depTerms:term*))
       let valueIds := fields.map mkIdent
       let mut body : Term ← `(pure ({ $[$fieldIds:ident := $valueIds:ident],* } : $ctx))
@@ -306,11 +411,11 @@ elab "wire" tyStx:term : term => do
       let j := j?.getD plan.size
       unless j < ids.size do throwError "[lentil] internal wire planning error"
       depTerms := depTerms.push ids[j]!
-    if info.component then
+    if info.kind.isComponent then
       let depIds := info.depNames.map mkIdent
       apps := apps.push (← `({ $[$depIds:ident := $depTerms:term],* }))
     else
-      let recipe := mkCIdent info.decl
+      let recipe := mkCIdent info.recipe
       apps := apps.push (← `($recipe:ident $depTerms:term*))
   let root := ids[ids.size - 1]!
   let mut body : Term ← `(pure $root)
@@ -328,7 +433,7 @@ elab_rules : command
       let infos := beanExt.getState (← getEnv)
       logInfo m!"flowchart TD"
       for info in infos do
-        if info.deps.isEmpty then logInfo m!"  {info.decl}"
-        for dep in info.deps do logInfo m!"  {dep} --> {info.decl}"
+        if info.deps.isEmpty then logInfo m!"  {info.source}"
+        for dep in info.deps do logInfo m!"  {dep} --> {info.source}"
 
 end Lentil

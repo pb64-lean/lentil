@@ -155,6 +155,13 @@ private def mkFromEnvInstance (declName : Name) : CommandElabM Bool := do
     if (isSubobjectField? env declName f).isSome then
       throwError
         "`FromEnv` does not support `extends`; give the parent structure its own field"
+  let alreadyDefined ← liftTermElabM do
+    let type := mkApp (mkConst ``FromEnv) (mkConst declName)
+    try
+      let _ ← synthInstance type
+      pure true
+    catch _ => pure false
+  if alreadyDefined then return true
   let ctorName := (getStructureCtor env declName).name
   let ty := mkCIdent declName
   let ctor := mkCIdent ctorName
