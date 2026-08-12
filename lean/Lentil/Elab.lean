@@ -132,8 +132,12 @@ private def analyzeStructure (decl : Name) : MetaM Recipe := do
   let mut names := #[]
   for field in fields do
     if (getDefaultFnForField? env decl field).isNone then
-      let fi ← getConstInfo field
-      let fieldTy := fi.type.bindingBody!
+      let some projection := getProjFnForField? env decl field
+        | throwError "[lentil] cannot resolve structure field `{decl}.{field}`"
+      let .forallE _ _ fieldTy _ := (← getConstInfo projection).type
+        | throwError "[lentil] invalid projection type for structure field `{decl}.{field}`"
+      unless !fieldTy.hasLooseBVars && !fieldTy.hasFVar && !fieldTy.hasMVar do
+        throwError "[lentil] dependency types must be closed"
       deps := deps.push fieldTy
       names := names.push field.getString!
   pure {
@@ -158,7 +162,12 @@ private def mkRecipeValue (r : Recipe) (pass depValues : Array Expr) : MetaM Exp
     let mut depIdx := 0
     for field in fields do
       if let some defaultFn := getDefaultFnForField? env structName field then
-        values := values.push (mkConst defaultFn)
+        let value? ← instantiateStructDefaultValueFn? defaultFn none #[] fun name => do
+          let some index := fields.findIdx? (name == ·) | return none
+          return values[index]?
+        let some (_, value) := value?
+          | throwError "[lentil] could not instantiate the default for field `{field}`"
+        values := values.push value
       else
         values := values.push depValues[depIdx]!
         depIdx := depIdx + 1
@@ -223,7 +232,7 @@ private def ensureUnregistered (source : Name) : CoreM Unit := do
 initialize registerBuiltinAttribute {
   name := `lentil
   descr := "register a definition or structure as a Lentil bean"
-  applicationTime := .afterTypeChecking
+  applicationTime := .afterCompilation
   add := fun decl stx kind => do
     unless kind == .global do throwError "[lentil] only global registration is supported"
     ensureUnregistered decl
@@ -231,7 +240,7 @@ initialize registerBuiltinAttribute {
     let info ← MetaM.run' do
       let recipe ← analyzeRecipe decl
       let kind := if recipe.component then BeanKind.component else BeanKind.factory
-      registerRecipe decl recipe kind prio
+      registerRecipe decl recipe kind prio true
     modifyEnv fun env => beanExt.addEntry env info
 }
 

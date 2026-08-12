@@ -26,6 +26,11 @@ structure Service where
   repo : Repo
   label : String := "lentil"
 
+@[lentil]
+structure DerivedDefault where
+  config : Config
+  mirror : Config := config
+
 #synth FromEnv FoobarConfig
 #synth EnvPrefix FoobarConfig
 #synth Bean FoobarConfig
@@ -50,6 +55,12 @@ def main : IO Unit := do
   let service ← wire Service
   unless service.repo.config.value == 99 do
     throw <| IO.userError "wire failed"
+  let prototype ← Bean.make (α := Service)
+  unless prototype.repo.config.value == 99 do
+    throw <| IO.userError "ordinary Bean.make failed"
+  let derivedDefault ← Bean.make (α := DerivedDefault)
+  unless derivedDefault.config.value == 99 && derivedDefault.mirror.value == 99 do
+    throw <| IO.userError "Bean.make did not instantiate a dependent structure default"
   unless ctx.foobarConfig.qux == "from-environment" do
     throw <| IO.userError "configuration bean did not read its environment"
   unless ctx.foobarConfig.baz == 8 && ctx.foobarConfig.maxRetries == 3 do
