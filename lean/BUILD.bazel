@@ -6,7 +6,10 @@ lean_library(
     name = "lentil",
     srcs = ["Lentil.lean"],
     strip_module_prefix = "lean",
-    deps = ["//lean/Lentil:core"],
+    deps = [
+        "//lean/Config:config",
+        "//lean/Lentil:core",
+    ],
 )
 
 lean_test(

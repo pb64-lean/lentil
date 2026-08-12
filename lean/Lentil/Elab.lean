@@ -333,6 +333,7 @@ private def validateAll : CommandElabM Unit := liftTermElabM do
   let infos := beanExt.getState (← getEnv)
   for info in infos do validateType infos info.provides
 
+/-- Validate every registered recipe visible at this composition root. -/
 syntax (name := validateBeansCmd) "validate_beans" : command
 elab_rules : command
   | `(validate_beans) => validateAll
@@ -361,6 +362,7 @@ private partial def orderProvider (infos : Array BeanInfo) (ty : Expr)
   for dep in info.deps do ordered ← orderProvider infos dep ordered
   pure <| ordered.push info
 
+/-- Generate a singleton-sharing context structure and its `build` action. -/
 syntax (name := makeContextCmd) "make_context" ident : command
 
 elab "make_context" ctx:ident : command => do
@@ -407,6 +409,7 @@ elab "make_context" ctx:ident : command => do
         let accessor := mkIdent (ctxName ++ fields[i]!)
         elabCommand (← `(instance : Has $ctx $ty := ⟨$accessor⟩))
 
+/-- Construct one registered bean and its dependency closure as an `IO` action. -/
 syntax (name := wireTerm) "wire" term : term
 
 private partial def collectPlan (infos : Array BeanInfo) (ty : Expr)
@@ -452,6 +455,7 @@ elab "wire" tyStx:term : term => do
     else body ← `(do let $id:ident : $typeStx := $app:term; $body:term)
   Term.elabTerm body (some <| ioType ty)
 
+/-- Print the visible bean registry as a Mermaid-style dependency flowchart. -/
 syntax (name := beanGraphCmd) "#bean_graph" : command
 elab_rules : command
   | `(#bean_graph) => do
