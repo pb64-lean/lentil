@@ -6,6 +6,11 @@ open Lean Elab Command Meta
 
 namespace Lentil
 
+/--
+Load a monomorphic structure from environment variables and register it as an
+effectful Lentil bean. The prefix is literal; include separators such as the
+customary trailing underscore in the string.
+-/
 syntax (name := lentil_config) "lentil_config" ppSpace str
   (ppSpace prio)? : attr
 
@@ -14,7 +19,7 @@ private def lowerFirst (s : String) : String :=
   | [] => "bean"
   | c :: cs => (String.singleton c.toLower) ++ String.ofList cs
 
-/-- Compile-time metadata persisted through module imports. -/
+/-- The construction strategy attached to a registered bean. -/
 inductive BeanKind where
   | factory
   | component
@@ -25,6 +30,7 @@ private def BeanKind.isComponent : BeanKind → Bool
   | .component => true
   | _ => false
 
+/-- Compile-time metadata persisted through module imports. -/
 structure BeanInfo where
   source : Name
   recipe : Name

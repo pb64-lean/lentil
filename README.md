@@ -33,6 +33,34 @@ structure Service where
   label : String := "production"
 ```
 
+Environment-backed configuration structures use `lentil_config`. The
+annotation replaces both `deriving FromEnv` and a separate `EnvPrefix`
+instance:
+
+```lean
+open EnvConfig
+
+@[lentil_config "APP_"]
+structure AppConfig where
+  port : Nat := 8080
+  publicUrl : String
+
+#synth FromEnv AppConfig
+#synth EnvPrefix AppConfig
+#synth Bean AppConfig
+```
+
+The string is the exact prefix consumed by `Config.Config`, including any
+trailing underscore. The attribute derives the existing environment decoder,
+generates the prefix instance used by `loadConfig`, and registers a compiled
+zero-argument `IO AppConfig` loader as an effectful bean. Consequently the
+same value can be obtained with `loadConfig AppConfig`, `wire AppConfig`,
+`Bean.make`, or a generated context. Use `@[lentil_config "APP_" high]` or a
+numeric priority to participate in ordinary Lentil bean selection.
+
+`Config.Config` remains an independent lower-level package; only Lentil's
+elaboration layer depends on and composes it.
+
 Use `@[lentil high]` or `@[lentil 2000]` for an intentional
 override. Equal highest priorities are rejected as ambiguous. `wire T` builds
 only the dependency closure of `T`; direct `Bean.make` has prototype semantics.

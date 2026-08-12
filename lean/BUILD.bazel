@@ -9,6 +9,13 @@ lean_library(
     deps = ["//lean/Lentil:core"],
 )
 
+lean_library(
+    name = "lentil_config_fixture",
+    srcs = ["LentilConfigFixture.lean"],
+    strip_module_prefix = "lean",
+    deps = [":lentil"],
+)
+
 lean_test(
     name = "lentil_test",
     srcs = ["LentilTest.lean"],
@@ -17,6 +24,7 @@ lean_test(
     strip_module_prefix = "lean",
     deps = [
         ":lentil",
+        ":lentil_config_fixture",
         "//lean/Config:config",
     ],
 )

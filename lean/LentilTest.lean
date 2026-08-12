@@ -1,5 +1,6 @@
 import Lentil
 import Config.Config
+import LentilConfigFixture
 
 open Lentil
 open EnvConfig
@@ -25,21 +26,11 @@ structure Service where
   repo : Repo
   label : String := "lentil"
 
-@[lentil_config "FOOBAR_"]
-structure FoobarConfig where
-  baz : Nat := 8
-  qux : String
-  maxRetries : Nat := 3
-
 #synth FromEnv FoobarConfig
 #synth EnvPrefix FoobarConfig
 #synth Bean FoobarConfig
 
 /-! Configuration beans participate in the same priority rules as other beans. -/
-@[lentil_config "high" 1200]
-structure PriorityConfig where
-  value : Nat := 11
-
 @[lentil 1300]
 def priorityOverride : PriorityConfig := ⟨99⟩
 

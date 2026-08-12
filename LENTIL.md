@@ -89,7 +89,7 @@ def router (us : UserService) : Request → IO Response := fun req => ...
 
 **Binder discipline.** Explicit binders are injected. Instance-implicit binders (`[Monad m]`, `[BEq k]`) are *not* beans — they are passed through onto the generated instance and resolved by ordinary typeclass search, which is almost always what the author means. Implicit binders are permitted only when determined by the explicit binders or result type; otherwise the attribute rejects the declaration at annotation time. The provided type and all dependency types must be closed, monomorphic terms of type `Type` (the `IO` in `Bean.make` pins us to `Type 0`; a universe-polymorphic pure-only variant is possible but out of scope).
 
-**Priorities.** `@[lentil (priority := high)]` (or a numeral) flows into both the generated instance's priority and the registry entry. Where several beans provide one type, priority is the `@Primary` mechanism; the root's ambiguity check (§6.4) treats a unique maximum as intentional override and anything else as an error.
+**Priorities.** `@[lentil high]` (or a numeral) flows into both the generated instance's priority and the registry entry. Where several beans provide one type, priority is the `@Primary` mechanism; the root's ambiguity check (§6.4) treats a unique maximum as intentional override and anything else as an error.
 
 ### 3.2 `@[lentil]` on a `structure`
 
@@ -109,7 +109,50 @@ structure UserService where
 
 There is deliberately no second attribute: the target's declaration kind already carries exactly the distinction a `@Component` spelling would encode, so a second name would add vocabulary without information. `@[lentil]` on a `def` reads as Spring's `@Bean`; `@[lentil]` on a `structure` reads as `@Component`. (Structures with more than one constructor — i.e., arbitrary inductives — are rejected in v1; annotate a factory `def` instead.)
 
-### 3.3 `@[autowired]` dissolves
+### 3.3 `@[lentil_config "PREFIX_"]` for environment-backed beans
+
+Configuration properties are a composition of the independent `Config.Config`
+package and Lentil's ordinary bean model. The declaration is intentionally
+self-contained:
+
+```lean
+open EnvConfig
+
+@[lentil_config "APP_"]
+structure AppConfig where
+  databaseUrl : String
+  workers : Nat := 4
+```
+
+The attribute performs four compile-time steps. It invokes Config's existing
+`FromEnv` deriving handler, emits `EnvPrefix AppConfig := ⟨"APP_"⟩` for
+compatibility with `loadConfig`, emits a compiled zero-argument loader
+equivalent to `loadConfigWith AppConfig "APP_"`, and registers that loader
+through the same recipe pipeline as `@[lentil]`. Its registry kind retains the
+source structure and literal prefix for diagnostics and code generation. The
+result is an effectful, dependency-free `Bean AppConfig`; configuration fields
+are populated by `Config.Config`, not treated as injectable bean dependencies.
+
+The prefix string is exact. In particular, callers include the trailing
+underscore when that is their environment naming convention. An empty prefix
+is valid. `@[lentil_config "APP_" high]` and numeric priorities use the same
+selection rules as ordinary beans. Applying both `lentil` and `lentil_config`
+to one declaration is rejected. Writing `deriving FromEnv` as well is
+redundant (and tolerated idempotently), while a separate `EnvPrefix` instance
+should be omitted because the annotation owns that declaration-level policy.
+
+The same restrictions as Config's deriving mechanism apply: the target is a
+closed, monomorphic structure and `extends` is not supported. At runtime,
+`loadConfig AppConfig`, `wire AppConfig`, direct `Bean.make`, and a generated
+context all use the same environment decoding logic; a context evaluates the
+configuration recipe once like any other singleton bean.
+
+The dependency direction stays one-way. `Config.Config` defines environment
+decoding and loaders without importing Lentil. `Lentil.Elab` imports Config and
+adds the integration attribute, so applications that only need Config retain a
+standalone package and test graph.
+
+### 3.4 `@[autowired]` dissolves
 
 Spring needs `@Autowired` because a Java class has many members and the container must know which ones to populate, by reflection, after construction. In this design injection happens in exactly one place — the arguments of a recipe — and the recipe's signature already declares them. There is nothing left for a field annotation to mark: every explicit binder of an annotated `def` and every non-defaulted field of an annotated `structure` is autowired, full stop. Opting a field *out* is expressed by giving it a default value, which is simultaneously the policy for what to use instead — strictly more information than `@Autowired(required = false)`.
 
