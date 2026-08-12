@@ -1,6 +1,6 @@
 import Lentil
 import Config.Config
-import LentilConfigFixture
+import Test.LentilConfigFixture
 
 open Lentil
 open EnvConfig
