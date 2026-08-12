@@ -6,6 +6,9 @@ open Lean Elab Command Meta
 
 namespace Lentil
 
+/-- Register a definition or structure as a Lentil bean. -/
+syntax (name := lentil) "lentil" (ppSpace prio)? : attr
+
 /--
 Load a monomorphic structure from environment variables and register it as an
 effectful Lentil bean. The prefix is literal; include separators such as the
@@ -62,14 +65,12 @@ private def mkBindIO (α β action : Expr) (k : Expr → MetaM Expr) : MetaM Exp
     let fn ← mkLambdaFVars #[value] body
     pure <| mkAppN (mkConst ``ioBind) #[α, β, action, fn]
 
-private partial def attrAtoms (stx : Syntax) : List String :=
-  if stx.isAtom then [stx.getAtomVal] else stx.getArgs.toList.flatMap attrAtoms
-
-private def parsePriority (stx : Syntax) : Nat :=
-  let atoms := attrAtoms stx
-  if atoms.contains "high" then 2000
-  else
-    (atoms.findSome? fun s => s.toNat?).getD 1000
+private def parsePriority (stx : Syntax) : AttrM Nat := do
+  let `(attr| lentil $[$priority?]?) := stx
+    | throwError "[lentil] expected an optional priority"
+  match priority? with
+  | some priority => Lean.liftCommandElabM <| Lean.Elab.liftMacroM <| evalPrio priority
+  | none => pure (eval_prio default)
 
 private def parseConfigArgs (stx : Syntax) : AttrM (String × Nat) := do
   let `(attr| lentil_config $envPrefix:str $[$priority?]?) := stx
@@ -236,7 +237,7 @@ initialize registerBuiltinAttribute {
   add := fun decl stx kind => do
     unless kind == .global do throwError "[lentil] only global registration is supported"
     ensureUnregistered decl
-    let prio := parsePriority stx
+    let prio ← parsePriority stx
     let info ← MetaM.run' do
       let recipe ← analyzeRecipe decl
       let kind := if recipe.component then BeanKind.component else BeanKind.factory

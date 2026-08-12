@@ -11,6 +11,7 @@ structure NumericPriority where value : Nat
 
 @[lentil] def config : IO Config := pure ⟨41⟩
 @[lentil high] def testConfig : Config := ⟨99⟩
+@[lentil 5000] def numericConfig : Config := ⟨77⟩
 @[lentil 1500] def numericPriority : NumericPriority := ⟨1500⟩
 @[lentil] def repo (cfg : Config) : Repo := ⟨cfg⟩
 
