@@ -10,6 +10,8 @@ package «lentil» where
   version := v!"0.1.0"
   description := "Compile-time dependency injection for Lean 4"
   keywords := #["dependency-injection", "metaprogramming", "bazel"]
+  homepage := "https://github.com/pb64-lean/lentil"
+  license := "Apache-2.0"
   leanOptions := #[⟨`experimental.module, true⟩]
 
 @[default_target]

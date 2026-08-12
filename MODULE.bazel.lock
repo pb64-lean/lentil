@@ -320,7 +320,7 @@
     "@@rules_lean+//lean:extensions.bzl%lean": {
       "general": {
         "bzlTransitiveDigest": "sNAKOvirNsXUwCR12JmUfmNEK6pQLBjbMBBgEL4Kl+w=",
-        "usagesDigest": "n/BXpX1xwSrAFz0jdc/u3EOZdqgSNGCblZ6IPIbBmvI=",
+        "usagesDigest": "NApgcgkIShAetjqTL4pP6q5+viaZbuDE7LLh9W958lI=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
         "envVariables": {},

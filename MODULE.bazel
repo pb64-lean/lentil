@@ -4,16 +4,29 @@ module(
     name = "lentil",
     version = "0.1.0",
     compatibility_level = 1,
+    bazel_compatibility = [">=8.0.0"],
 )
 
+# Base Lean build rules. Overrides are honored only in the root module, so pin
+# standalone Lentil builds to the current public rules_lean main revision.
+# Downstream consumers select their own override or registry version.
 bazel_dep(name = "rules_lean", version = "0.1.0")
-local_path_override(
+archive_override(
     module_name = "rules_lean",
-    path = "../rules_lean",
+    integrity = "sha256-R04+5hNuca2KRdLDQDnQ68hZYjpKcw6p6kz/aU/fmAc=",
+    strip_prefix = "rules_lean-fbc2dd0626da1dee86348ff4841798ea8c8cbb34",
+    urls = [
+        "https://github.com/pb64-lean/rules_lean/archive/fbc2dd0626da1dee86348ff4841798ea8c8cbb34.tar.gz",
+    ],
 )
 
-# Use the Lean package from rules_lean's pinned nixpkgs revision.
-lean = use_extension("@rules_lean//lean:extensions.bzl", "lean")
+# Lean toolchain for Lentil's own builds and tests only. Consumers remain free
+# to configure and register their own rules_lean toolchain.
+lean = use_extension(
+    "@rules_lean//lean:extensions.bzl",
+    "lean",
+    dev_dependency = True,
+)
 lean.nix_toolchain(
     name = "lean4",
     attr = "lean4_upstream_std",
@@ -22,5 +35,7 @@ lean.nix_toolchain(
 )
 use_repo(lean, "lean4_toolchain")
 
-register_toolchains("@lean4_toolchain//:all")
-
+register_toolchains(
+    "@lean4_toolchain//:all",
+    dev_dependency = True,
+)

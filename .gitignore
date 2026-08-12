@@ -1,4 +1,7 @@
-bazel-*
+/bazel-*
 .lake/
 .bazelbsp/
-
+.bazelrc.user
+.DS_Store
+/result
+/result-*
