@@ -1,5 +1,6 @@
 import Config.Config
 import Lentil.Core
+import Lentil.Managed
 import Lentil.Elab
 
 /-!

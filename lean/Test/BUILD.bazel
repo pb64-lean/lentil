@@ -1,6 +1,31 @@
-load("@rules_lean//lean:defs.bzl", "lean_library", "lean_test")
+load("@rules_lean//lean:defs.bzl", "lean_binary", "lean_library", "lean_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 package(default_visibility = ["//visibility:public"])
+
+lean_test(
+    name = "managed_test",
+    size = "small",
+    srcs = ["ManagedTest.lean"],
+    strip_module_prefix = "lean",
+    deps = ["//lean:lentil"],
+)
+
+lean_binary(
+    name = "signal_fixture",
+    srcs = ["SignalFixture.lean"],
+    strip_module_prefix = "lean",
+    deps = ["//:signals"],
+)
+
+sh_test(
+    name = "signals_test",
+    size = "small",
+    srcs = ["signals_test.sh"],
+    args = ["$(location :signal_fixture)"],
+    data = [":signal_fixture"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
 
 lean_library(
     name = "lentil_config_fixture",

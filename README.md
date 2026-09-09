@@ -55,11 +55,13 @@ The implemented surface includes:
   `Has`;
 - persistent registration metadata across transitive imports, plus
   `validate_beans` and `#bean_graph` composition-root checks; and
-- environment-backed configuration beans through `@[lentil_config "PREFIX_"]`.
+- environment-backed configuration beans through `@[lentil_config "PREFIX_"]`;
+- optional managed resource composition with rollback, phased cleanup, retained
+  tasks, joined close, and separate readiness/liveness state.
 
 Recipes are currently restricted to closed, monomorphic `Type 0` values and
 plain or `IO` results. Parameterized structures, universe-polymorphic recipes,
-request/session scopes, automatic cleanup, and runtime graph mutation are out
+request/session scopes and runtime graph mutation are out
 of scope. Lentil generates and typechecks code, but it does not prove semantic
 properties of a recipe or of the runtime resources it constructs.
 
@@ -87,6 +89,76 @@ bazel build //...
 bazel test //...
 lake build
 ```
+
+## Managed applications
+
+Ordinary `wire`, `Bean.make`, and `make_context` remain construction-only.
+Use `@[lentil_managed]` on a definition returning `IO (Resource T)` to transfer
+cleanup obligations to a generated application owner:
+
+```lean
+@[lentil_managed] def database (config : Config) : IO (Resource Database) := do
+  let db ← Database.connect config
+  return { value := db, hooks := { release := db.close } }
+
+@[lentil_managed] def listener (db : Database) : IO (Resource Listener) := do
+  let listener ← Listener.start db
+  return { value := listener, hooks := {
+    quiesce := listener.stopAdmission
+    drain := listener.join
+    release := listener.release } }
+
+make_managed_context AppContext
+
+def run : IO Unit := do
+  let app ← AppContext.build
+  app.use fun context => do
+    app.scope.markReady
+    context.listener.waitForShutdown
+```
+
+The example resource types/methods are application-defined. Generated fields
+and `Has` access expose the underlying `T`, not `Resource T`. Plain recipes
+may depend on managed ones in this plan. Managed recipes deliberately have no
+`Bean` instance, and unmanaged plans reject a managed dependency closure.
+
+Construction is dependency-first and singleton-sharing. Failed construction
+rolls back all resources already registered, including when a subsequent plain
+recipe fails. Each resource-producing action must clean any partial acquisition
+if it throws before returning `Resource`. Cleanup runs **all quiesce hooks,
+then all drain hooks, then all release hooks**, in reverse construction order
+within every phase. Dependencies stay available through dependent drains.
+Every hook is attempted even after failures; `CloseReport` names the resource,
+phase, and error. `Application.use` preserves both body and cleanup failures.
+
+`Scope.close` is idempotent and joined: concurrent callers wait for one cleanup
+owner and receive the identical report, including errors. A close waits for an
+in-flight acquisition; acquisitions after closing starts fail without executing.
+Acquisition callbacks run under a scope mutex and must not re-enter their scope.
+Cleanup callbacks run outside the mutex but must not recursively close it.
+Hooks must terminate; this library intentionally cannot force a blocked resource
+to finish or claim it has drained after abandoning its task.
+
+`Scope.spawn name action stop` retains a normal Lean IO task, invokes the
+cooperative stop action during quiesce, and joins/reports it during drain.
+`stop` must actually unblock the task: cancelling a task does not interrupt
+arbitrary blocking IO. No new scheduler, timeout runtime, or transport is added.
+
+`Scope.health` starts live but not ready. Explicit `markReady` enables readiness;
+close withdraws readiness before invoking hooks and liveness remains true until
+cleanup finishes. Consumers map this state to their preferred health protocol.
+
+The runtime can be imported alone as `Lentil.Managed` (`@lentil//:managed`),
+without the DI elaborator or transports. Optional `Lentil.Signals`
+(`@lentil//:signals`) owns libuv SIGINT/SIGTERM waiters through a resource and
+offers nonblocking `poll`; it spawns no blocked continuation tasks. POSIX signal
+delivery is tested on Linux; no Windows SIGTERM guarantee is made.
+
+Validation includes acquisition rollback, exact phased ordering, cleanup/body
+failure preservation, concurrent acquisition/close and repeated joined close,
+task failure/join tests, downstream generated contexts, and real process
+SIGINT/SIGTERM delivery. Run `lake build managed_test signal_fixture` in addition
+to the ordinary Lake developer checks.
 
 ## Source-checkout consumer setup
 

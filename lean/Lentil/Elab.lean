@@ -1,6 +1,7 @@
 import Lean
 import Config.Config
 import Lentil.Core
+import Lentil.Managed
 
 open Lean Elab Command Meta
 
@@ -8,6 +9,9 @@ namespace Lentil
 
 /-- Register a definition or structure as a Lentil bean. -/
 syntax (name := lentil) "lentil" (ppSpace prio)? : attr
+
+/-- Register an acquired resource; only managed composition may construct it. -/
+syntax (name := lentil_managed) "lentil_managed" (ppSpace prio)? : attr
 
 /--
 Load a monomorphic structure from environment variables and register it as an
@@ -41,6 +45,7 @@ private structure BeanInfo where
   deps : Array Expr
   depNames : Array Name
   effectful : Bool
+  managed : Bool := false
   priority : Nat
   deriving Inhabited
 
@@ -243,6 +248,33 @@ initialize registerBuiltinAttribute {
     modifyEnv fun env => beanExt.addEntry env info
 }
 
+initialize registerBuiltinAttribute {
+  name := `lentil_managed
+  descr := "register a resource-producing definition for managed composition"
+  applicationTime := .afterCompilation
+  add := fun decl stx kind => do
+    unless kind == .global do throwError "[lentil_managed] only global registration is supported"
+    ensureUnregistered decl
+    let `(attr| lentil_managed $[$priority?]?) := stx
+      | throwError "[lentil_managed] expected an optional priority"
+    let prio ← match priority? with
+      | some priority => Lean.liftCommandElabM <| Lean.Elab.liftMacroM <| evalPrio priority
+      | none => pure (eval_prio default)
+    let info ← MetaM.run' do
+      let recipe ← analyzeDef decl
+      unless recipe.effectful do
+        throwError "[lentil_managed] expected IO (Lentil.Resource T)"
+      let (``Lentil.Resource, #[provides]) := recipe.provides.getAppFnArgs
+        | throwError "[lentil_managed] expected IO (Lentil.Resource T)"
+      -- Deliberately no Bean instance: a prototype action cannot transfer its
+      -- cleanup obligations to an owner. Managed plans call the recipe directly.
+      pure ({
+        source := decl, recipe := decl, inst := generatedName "managed" decl,
+        kind := .factory, provides, deps := recipe.deps, depNames := recipe.depNames,
+        effectful := true, managed := true, priority := prio } : BeanInfo)
+    modifyEnv fun env => beanExt.addEntry env info
+}
+
 private def generateEnvPrefixInstance (decl : Name) (ty : Expr) (envPrefix : String) : MetaM Name := do
   let instName := generatedName "instEnvPrefix" decl
   let instType := mkApp (mkConst ``EnvConfig.EnvPrefix) ty
@@ -365,7 +397,10 @@ private partial def orderProvider (infos : Array BeanInfo) (ty : Expr)
 /-- Generate a singleton-sharing context structure and its `build` action. -/
 syntax (name := makeContextCmd) "make_context" ident : command
 
-elab "make_context" ctx:ident : command => do
+/-- Generate a context whose build returns an owned Application. -/
+syntax (name := makeManagedContextCmd) "make_managed_context" ident : command
+
+private def elaborateContext (ctx : Ident) (managed : Bool) : CommandElabM Unit := do
       validateAll
       let infos := beanExt.getState (← getEnv)
       let winners ← liftTermElabM <| infos.filterM fun info => do
@@ -375,6 +410,8 @@ elab "make_context" ctx:ident : command => do
         for winner in winners do ordered ← orderProvider infos winner.provides ordered
         pure ordered
       let fields := uniqueFieldNames selected
+      if !managed && selected.any (·.managed) then
+        throwError "[lentil] managed resources require make_managed_context"
       let types ← liftTermElabM <| selected.mapM fun i => PrettyPrinter.delab i.provides
       let fieldIds := fields.map mkIdent
       elabCommand (← `(structure $ctx where $[$fieldIds:ident : $types:term]* ))
@@ -395,19 +432,30 @@ elab "make_context" ctx:ident : command => do
           let recipe := mkCIdent info.recipe
           apps := apps.push (← `($recipe:ident $depTerms:term*))
       let valueIds := fields.map mkIdent
+      let scopeId := mkIdent (← liftCoreM <| mkFreshUserName `scope)
       let mut body : Term ← `(pure ({ $[$fieldIds:ident := $valueIds:ident],* } : $ctx))
       for i in List.range selected.size |>.reverse do
         let id := fieldIds[i]!
         let app := apps[i]!
         let ty := types[i]!
-        if selected[i]!.effectful then body ← `(do let $id:ident : $ty ← $app:term; $body:term)
+        if selected[i]!.managed then
+          let label := Syntax.mkStrLit selected[i]!.source.toString
+          body ← `(do let $id:ident : $ty ← Scope.acquire $scopeId $label $app; $body:term)
+        else if selected[i]!.effectful then body ← `(do let $id:ident : $ty ← $app:term; $body:term)
         else body ← `(do let $id:ident : $ty := $app:term; $body:term)
       let buildName := mkIdent (ctxName ++ `build)
-      elabCommand (← `(def $buildName : IO $ctx := $body))
+      if managed then
+        elabCommand (← `(def $buildName : IO (Application $ctx) :=
+          buildManaged (fun $scopeId => $body)))
+      else
+        elabCommand (← `(def $buildName : IO $ctx := $body))
       for h : i in *...selected.size do
         let ty := types[i]!
         let accessor := mkIdent (ctxName ++ fields[i]!)
         elabCommand (← `(instance : Has $ctx $ty := ⟨$accessor⟩))
+
+elab "make_context" ctx:ident : command => elaborateContext ctx false
+elab "make_managed_context" ctx:ident : command => elaborateContext ctx true
 
 /-- Construct one registered bean and its dependency closure as an `IO` action. -/
 syntax (name := wireTerm) "wire" term : term
@@ -427,6 +475,8 @@ elab "wire" tyStx:term : term => do
   let infos := beanExt.getState (← getEnv)
   validateType infos ty
   let plan ← collectPlan infos ty
+  if plan.any (·.managed) then
+    throwError "[lentil] managed resources require make_managed_context"
   let names := uniqueFieldNames plan
   let ids := names.map mkIdent
   let types ← plan.mapM fun i => PrettyPrinter.delab i.provides

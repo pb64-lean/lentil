@@ -1,0 +1,174 @@
+import Lentil
+
+open Lentil
+
+private def check (condition : Bool) (message : String) : IO Unit :=
+  unless condition do throw <| IO.userError message
+
+private def expectFailure (action : IO α) (fragment : String) : IO Unit := do
+  let error ← try
+    let _ ← action
+    pure none
+  catch error => pure (some error.toString)
+  match error with
+  | none => throw <| IO.userError s!"expected error containing {fragment}"
+  | some message => check ((message.splitOn fragment).length > 1) message
+
+abbrev Events := Std.Mutex (Array String)
+private def emit (events : Events) (value : String) : IO Unit :=
+  events.atomically do modify (·.push value)
+private def eventsOf (events : Events) : IO (Array String) := events.atomically get
+
+private def tracked (events : Events) (name : String) : IO (Resource String) := do
+  emit events s!"{name}.acquire"
+  return { value := name, hooks := {
+    quiesce := emit events s!"{name}.quiesce"
+    drain := emit events s!"{name}.drain"
+    release := emit events s!"{name}.release" } }
+
+structure Database where name : String
+structure Endpoint where database : Database
+
+initialize compositionEvents : Events ← Std.Mutex.new #[]
+
+@[lentil_managed] def database : IO (Resource Database) := do
+  let resource ← tracked compositionEvents "db"
+  return { value := ⟨resource.value⟩, hooks := resource.hooks }
+
+@[lentil_managed] def endpoint (db : Database) : IO (Resource Endpoint) := do
+  let resource ← tracked compositionEvents "endpoint"
+  return { value := ⟨db⟩, hooks := resource.hooks }
+
+validate_beans
+make_managed_context Context
+
+/-- error: [lentil] managed resources require make_managed_context -/
+#guard_msgs in
+make_context Unowned
+
+/--
+error: overloaded, errors
+  [lentil] managed resources require make_managed_context
+
+  elaboration function for `Lentil.wireTerm` has not been implemented
+    wire Endpoint
+-/
+#guard_msgs (whitespace := lax) in
+def leaking : IO Endpoint := wire Endpoint
+
+structure Broken where value : Nat
+@[lentil] def broken (_db : Database) : IO Broken :=
+  throw <| IO.userError "plain dependent startup failed"
+make_managed_context BrokenContext
+
+private def testComposition : IO Unit := do
+  let app ← Context.build
+  check (app.value.endpoint.database.name == "db") "managed dependency wiring"
+  let endpoint : Endpoint := Lentil.get app.value
+  check (endpoint.database.name == "db") "typed managed access"
+  check (!(← app.scope.health).ready && (← app.scope.health).live) "startup health"
+  app.scope.markReady
+  check (← app.scope.health).ready "ready health"
+  let report ← app.close
+  check report.failures.isEmpty "normal cleanup"
+  check ((← eventsOf compositionEvents) == #["db.acquire", "endpoint.acquire",
+    "endpoint.quiesce", "db.quiesce", "endpoint.drain", "db.drain",
+    "endpoint.release", "db.release"]) "phase/dependency ordering"
+  check (!(← app.scope.health).ready && !(← app.scope.health).live) "closed health"
+  check ((← app.close) == report) "idempotent report"
+  expectFailure (app.scope.markReady) "cannot mark"
+  expectFailure (app.scope.acquire "late" (tracked compositionEvents "late")) "cannot acquire"
+
+private def testRollback : IO Unit := do
+  compositionEvents.atomically (set (#[] : Array String))
+  expectFailure BrokenContext.build "plain dependent startup failed"
+  check ((← eventsOf compositionEvents) == #["db.acquire", "endpoint.acquire",
+    "endpoint.quiesce", "db.quiesce", "endpoint.drain", "db.drain",
+    "endpoint.release", "db.release"]) "generated plain-recipe failure rollback"
+  let events ← Std.Mutex.new #[]
+  expectFailure (buildManaged fun scope => do
+    let _ ← scope.acquire "db" (tracked events "db")
+    let _ ← scope.acquire "broken" (throw <| IO.userError "acquisition failed" : IO (Resource Unit))
+    pure ()) "acquisition failed"
+  check ((← eventsOf events) == #["db.acquire", "db.quiesce", "db.drain", "db.release"])
+    "failed acquisition rollback"
+  expectFailure (buildManaged fun scope => do
+    let _ ← scope.acquire "broken cleanup" (pure { value := (), hooks := {
+      release := throw <| IO.userError "release failed" } })
+    throw <| IO.userError "startup failed" : IO (Application Unit)) "rollback failures"
+
+private def testJoinedClose : IO Unit := do
+  let scope ← Scope.new
+  let entered ← IO.Promise.new
+  let release ← IO.Promise.new
+  let count ← Std.Mutex.new (0 : Nat)
+  let _ ← scope.acquire "gated" (pure { value := (), hooks := {
+    quiesce := do
+      count.atomically do modify (· + 1)
+      entered.resolve ()
+      IO.wait release.result!
+      throw <| IO.userError "quiesce failure"
+    drain := throw <| IO.userError "drain failure"
+    release := throw <| IO.userError "release failure" } })
+  scope.markReady
+  let first ← IO.asTask scope.close
+  IO.wait entered.result!
+  check (!(← scope.health).ready && (← scope.health).live) "quiescing health"
+  let rest ← (List.range 20).mapM fun _ => IO.asTask scope.close
+  for task in rest do check (!(← IO.hasFinished task)) "close did not join owner"
+  release.resolve ()
+  let expected ← IO.ofExcept (← IO.wait first)
+  check (expected.failures.size == 3) "cleanup did not continue through all phases"
+  check (expected.failures.map (·.phase) == #[.quiesce, .drain, .release]) "failure phases"
+  check (expected.failures.all (·.resource == "gated")) "failure ownership"
+  for task in rest do
+    check ((← IO.ofExcept (← IO.wait task)) == expected) "concurrent close report mismatch"
+  check ((← count.atomically get) == 1) "duplicate cleanup"
+  check ((← scope.close) == expected) "repeat failed cleanup report"
+
+private def testAcquireCloseRace : IO Unit := do
+  let scope ← Scope.new
+  let entered ← IO.Promise.new
+  let release ← IO.Promise.new
+  let cleaned ← Std.Mutex.new false
+  let acquiring ← IO.asTask <| scope.acquire "slow" do
+    entered.resolve ()
+    IO.wait release.result!
+    return { value := 42, hooks := { release := cleaned.atomically (set true) } }
+  IO.wait entered.result!
+  let closing ← IO.asTask scope.close
+  check (!(← IO.hasFinished closing)) "close abandoned acquisition"
+  release.resolve ()
+  check ((← IO.ofExcept (← IO.wait acquiring)) == 42) "acquired value"
+  (← IO.ofExcept (← IO.wait closing)).throwIfFailed
+  check (← cleaned.atomically get) "close missed in-flight acquisition"
+
+private def testTasks : IO Unit := do
+  let scope ← Scope.new
+  let stop ← IO.Promise.new
+  let finished ← Std.Mutex.new false
+  let task ← scope.spawn "worker" (do
+    IO.wait stop.result!
+    finished.atomically (set true)) (stop.resolve ())
+  (← scope.close).throwIfFailed
+  check (← IO.hasFinished task) "close did not join worker"
+  check (← finished.atomically get) "worker did not finish"
+  let scope ← Scope.new
+  let _ ← scope.spawn "failed worker" (throw <| IO.userError "worker failed") (pure ())
+  check ((← scope.close).failures.size == 1) "task error was swallowed"
+
+def main : IO Unit := do
+  testComposition
+  testRollback
+  for _ in [:30] do
+    testJoinedClose
+    testAcquireCloseRace
+    testTasks
+  let app ← buildManaged fun _ => pure ()
+  expectFailure (app.use fun _ => throw <| IO.userError "body failed" : IO Unit) "body failed"
+  check (!(← app.scope.health).live) "body failure did not close"
+  let app ← buildManaged fun scope =>
+    scope.acquire "failing release" (pure { value := (), hooks := {
+      release := throw <| IO.userError "release error" } })
+  expectFailure (app.use fun _ => throw <| IO.userError "body failed" : IO Unit) "body failed; cleanup failures"
+  IO.println "managed lifecycle: all tests passed"

@@ -30,6 +30,14 @@ make_context AppContext
 #synth Has AppContext AppConfig
 #synth Has AppContext Service
 
+structure OwnedClient where
+  client : Client
+
+@[lentil_managed] def ownedClient (client : Client) : IO (Resource OwnedClient) :=
+  pure { value := ⟨client⟩ }
+
+make_managed_context OwnedContext
+
 def main : IO Unit := do
   let ctx ← AppContext.build
   unless ctx.service.client.endpoint == "api.example.test" do
@@ -47,3 +55,7 @@ def main : IO Unit := do
   let prototype ← Bean.make (α := Service)
   unless prototype.client.endpoint == "api.example.test" do
     throw <| IO.userError "Bean.make did not construct the downstream service"
+  let owned ← OwnedContext.build
+  owned.use fun ctx => do
+    unless ctx.ownedClient.client.endpoint == "api.example.test" do
+      throw <| IO.userError "managed downstream composition failed"

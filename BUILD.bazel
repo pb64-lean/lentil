@@ -10,3 +10,6 @@ alias(
     name = "lentil",
     actual = "//lean:lentil",
 )
+
+alias(name = "managed", actual = "//lean/Lentil:managed")
+alias(name = "signals", actual = "//lean/Lentil:signals")

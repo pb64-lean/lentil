@@ -9,5 +9,18 @@ lean_library(
         "Elab.lean",
     ],
     strip_module_prefix = "lean",
-    deps = ["//lean/Config:config"],
+    deps = ["//lean/Config:config", ":managed"],
+)
+
+lean_library(
+    name = "managed",
+    srcs = ["Managed.lean"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
+    name = "signals",
+    srcs = ["Signals.lean"],
+    strip_module_prefix = "lean",
+    deps = [":managed"],
 )

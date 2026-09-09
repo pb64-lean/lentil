@@ -34,3 +34,11 @@ lean_lib «Config» where
 lean_exe «config_test» where
   srcDir := "lean"
   root := `Test.ConfigTest
+
+lean_exe «managed_test» where
+  srcDir := "lean"
+  root := `Test.ManagedTest
+
+lean_exe «signal_fixture» where
+  srcDir := "lean"
+  root := `Test.SignalFixture
