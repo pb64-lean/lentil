@@ -128,8 +128,20 @@ recipe fails. Each resource-producing action must clean any partial acquisition
 if it throws before returning `Resource`. Cleanup runs **all quiesce hooks,
 then all drain hooks, then all release hooks**, in reverse construction order
 within every phase. Dependencies stay available through dependent drains.
-Every hook is attempted even after failures; `CloseReport` names the resource,
-phase, and error. `Application.use` preserves both body and cleanup failures.
+Every quiesce/drain hook is attempted even after failures. If any drain fails,
+all releases are withheld and the scope retains the hooks: a database must not
+be closed underneath a still-running handler. `CloseReport.releasesDeferred`
+makes this explicit. `Scope.resumeClose` retries drains only (joining must be
+repeatable), then releases once after every drain succeeds. Release failures do
+not skip other release hooks and are never retried automatically because an
+underlying handle may already have been consumed. `CloseReport` names each
+resource, phase, and error. `Application.use` preserves body/cleanup failures.
+
+Generated `AppContext.tryBuild` and the runtime `tryBuildManaged` return
+`Except BuildFailure (Application T)`. A failure retains its primary error,
+cleanup report, and scope for explicit recovery if rollback cannot drain.
+Use this checked API for recoverable startup. The throwing `.build` convenience
+is intended for process-fatal startup; its exception cannot return ownership.
 
 `Scope.close` is idempotent and joined: concurrent callers wait for one cleanup
 owner and receive the identical report, including errors. A close waits for an
@@ -145,8 +157,9 @@ cooperative stop action during quiesce, and joins/reports it during drain.
 arbitrary blocking IO. No new scheduler, timeout runtime, or transport is added.
 
 `Scope.health` starts live but not ready. Explicit `markReady` enables readiness;
-close withdraws readiness before invoking hooks and liveness remains true until
-cleanup finishes. Consumers map this state to their preferred health protocol.
+close withdraws readiness before invoking hooks and liveness remains true during
+cleanup. A deferred-drain failure makes liveness false and records `drainFailed`;
+the hooks remain retained for recovery. Consumers map this to their health protocol.
 
 The runtime can be imported alone as `Lentil.Managed` (`@lentil//:managed`),
 without the DI elaborator or transports. Optional `Lentil.Signals`

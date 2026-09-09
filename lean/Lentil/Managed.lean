@@ -15,6 +15,8 @@ structure CleanupFailure where
 
 structure CloseReport where
   failures : Array CleanupFailure := #[]
+  /-- A drain failed; dependencies have deliberately not been released. -/
+  releasesDeferred : Bool := false
   deriving BEq, Repr, Inhabited
 
 def CloseReport.throwIfFailed (report : CloseReport) : IO Unit := do
@@ -36,7 +38,7 @@ structure Resource (α : Type) where
   hooks : ResourceHooks := {}
 
 inductive Lifecycle where
-  | starting | ready | closing | closed
+  | starting | ready | closing | drainFailed | closed
   deriving BEq, Repr, Inhabited
 
 structure Health where
@@ -62,7 +64,9 @@ def new : IO Scope := return ⟨← Std.Mutex.new {}⟩
 
 def health (scope : Scope) : IO Health := scope.state.atomically do
   let lifecycle := (← get).lifecycle
-  return { lifecycle, live := lifecycle != .closed, ready := lifecycle == .ready }
+  return {
+    lifecycle, live := lifecycle != .closed && lifecycle != .drainFailed,
+    ready := lifecycle == .ready }
 
 def markReady (scope : Scope) : IO Unit := scope.state.atomically do
   let state ← get
@@ -81,46 +85,69 @@ def acquire (scope : Scope) (name : String) (action : IO (Resource α)) : IO α 
     set { state with resources := state.resources.push (name, resource.hooks) }
     return resource.value
 
-private def clean (resources : Array (String × ResourceHooks)) : IO CloseReport := do
+private def clean (resources : Array (String × ResourceHooks)) (resume : Bool) : IO CloseReport := do
   let mut failures := #[]
+  let mut drainFailed := false
   for phase in #[CleanupPhase.quiesce, .drain, .release] do
+    if phase == .quiesce && resume then continue
+    if phase == .release && drainFailed then
+      return { failures, releasesDeferred := true }
     for (name, hooks) in resources.reverse do
       try
         match phase with
         | .quiesce => hooks.quiesce
         | .drain => hooks.drain
         | .release => hooks.release
-      catch error => failures := failures.push ⟨name, phase, error.toString⟩
-  return ⟨failures⟩
+      catch error =>
+        failures := failures.push ⟨name, phase, error.toString⟩
+        if phase == .drain then drainFailed := true
+  return { failures }
 
-/-- Exactly one caller performs cleanup; concurrent/repeated callers join the
-same completion/report. All phases continue after errors. Readiness drops first. -/
-def close (scope : Scope) : IO CloseReport := do
+private def closeImpl (scope : Scope) (resume : Bool) : IO CloseReport := do
   let (completion, owned) ← scope.state.atomically do
     let state ← get
-    if let some completion := state.completion then
-      return (completion, none)
-    else
-      let completion ← IO.Promise.new
-      set { state with lifecycle := .closing, resources := #[], completion := some completion }
-      return (completion, some state.resources)
-  if let some resources := owned then
-    let report ← clean resources
-    scope.state.atomically do modify fun state => { state with lifecycle := .closed }
+    let retry := resume && state.lifecycle == .drainFailed
+    if !retry then
+      if let some completion := state.completion then return (completion, none)
+    let completion ← IO.Promise.new
+    set { state with lifecycle := .closing, resources := #[], completion := some completion }
+    return (completion, some (state.resources, retry))
+  if let some (resources, retry) := owned then
+    let report ← clean resources retry
+    scope.state.atomically do modify fun state => {
+      state with
+      lifecycle := if report.releasesDeferred then .drainFailed else .closed
+      resources := if report.releasesDeferred then resources else #[] }
     completion.resolve report
     return report
   else
     IO.wait completion.result!
 
+/-- Exactly one caller cleans up; repeated/concurrent callers join one report.
+Every quiesce and drain is attempted, but any failed drain withholds ALL releases
+and retains the hooks. This prevents closing dependencies beneath live work.
+Release errors are reported without retrying potentially consumed handles. -/
+def close (scope : Scope) : IO CloseReport := scope.closeImpl false
+
+/-- Explicitly resume after a deferred release: rerun all drains (which must
+support repeated joining), then release once if every drain succeeds. Quiesce
+is not repeated. Concurrent callers join the new close attempt. Otherwise this
+is equivalent to close. The caller must arrange progress before retrying. -/
+def resumeClose (scope : Scope) : IO CloseReport := scope.closeImpl true
+
 /-- Retain a task, request cooperative stop at quiesce, and join it at drain.
 `stop` must unblock the action: `IO.cancel` does not interrupt arbitrary blocking
-IO. A failed task is reported as a drain failure, never swallowed. -/
+IO. A failed task is reported after joining, during release, never swallowed. -/
 def spawn (scope : Scope) (name : String) (action stop : IO Unit) :
     IO (Task (Except IO.Error Unit)) :=
   scope.acquire name do
     let task ← IO.asTask action
-    return { value := task, hooks := { quiesce := stop, drain := do
-      IO.ofExcept (← IO.wait task) } }
+    -- Joining a failed task is safe, but must still report the task error. A
+    -- release hook reports it after all drains establish ownership settlement.
+    return { value := task, hooks := {
+      quiesce := stop
+      drain := do discard <| IO.wait task
+      release := do IO.ofExcept (← IO.wait task) } }
 
 end Scope
 
@@ -130,16 +157,28 @@ structure Application (α : Type) where
 
 def Application.close (app : Application α) : IO CloseReport := app.scope.close
 
-/-- Roll back every registered resource on failure. The primary error and any
-cleanup failures are preserved in the diagnostic. Readiness remains explicit. -/
-def buildManaged (build : Scope → IO α) : IO (Application α) := do
+/-- A checked failed build retains its rollback owner for explicit recovery. -/
+structure BuildFailure where
+  error : IO.Error
+  cleanup : CloseReport
+  scope : Scope
+
+def tryBuildManaged (build : Scope → IO α) : IO (Except BuildFailure (Application α)) := do
   let scope ← Scope.new
   try
-    return ⟨← build scope, scope⟩
+    return .ok ⟨← build scope, scope⟩
   catch error =>
-    let report ← scope.close
-    if report.failures.isEmpty then throw error
-    throw <| IO.userError s!"{error}; rollback failures: {repr report.failures}"
+    return .error { error, cleanup := ← scope.close, scope }
+
+/-- Process-fatal startup convenience. Roll back registered resources and
+preserve errors in the diagnostic. For recoverable startup, use tryBuildManaged
+so a failed drain returns its retained scope rather than only an IO error. -/
+def buildManaged (build : Scope → IO α) : IO (Application α) := do
+  match ← tryBuildManaged build with
+  | .ok app => return app
+  | .error failure =>
+    if failure.cleanup.failures.isEmpty then throw failure.error
+    throw <| IO.userError s!"{failure.error}; rollback failures: {repr failure.cleanup}"
 
 /-- Bracket an application, preserving both body and cleanup failures. -/
 def Application.use (app : Application α) (body : α → IO β) : IO β := do

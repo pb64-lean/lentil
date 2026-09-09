@@ -447,6 +447,9 @@ private def elaborateContext (ctx : Ident) (managed : Bool) : CommandElabM Unit 
       if managed then
         elabCommand (← `(def $buildName : IO (Application $ctx) :=
           buildManaged (fun $scopeId => $body)))
+        let tryBuildName := mkIdent (ctxName ++ `tryBuild)
+        elabCommand (← `(def $tryBuildName : IO (Except BuildFailure (Application $ctx)) :=
+          tryBuildManaged (fun $scopeId => $body)))
       else
         elabCommand (← `(def $buildName : IO $ctx := $body))
       for h : i in *...selected.size do

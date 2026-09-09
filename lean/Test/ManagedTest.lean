@@ -102,14 +102,17 @@ private def testJoinedClose : IO Unit := do
   let entered ← IO.Promise.new
   let release ← IO.Promise.new
   let count ← Std.Mutex.new (0 : Nat)
+  let failDrain ← Std.Mutex.new true
+  let released ← Std.Mutex.new false
   let _ ← scope.acquire "gated" (pure { value := (), hooks := {
     quiesce := do
       count.atomically do modify (· + 1)
       entered.resolve ()
       IO.wait release.result!
       throw <| IO.userError "quiesce failure"
-    drain := throw <| IO.userError "drain failure"
-    release := throw <| IO.userError "release failure" } })
+    drain := do
+      if ← failDrain.atomically get then throw <| IO.userError "drain failure"
+    release := released.atomically (set true) } })
   scope.markReady
   let first ← IO.asTask scope.close
   IO.wait entered.result!
@@ -118,13 +121,19 @@ private def testJoinedClose : IO Unit := do
   for task in rest do check (!(← IO.hasFinished task)) "close did not join owner"
   release.resolve ()
   let expected ← IO.ofExcept (← IO.wait first)
-  check (expected.failures.size == 3) "cleanup did not continue through all phases"
-  check (expected.failures.map (·.phase) == #[.quiesce, .drain, .release]) "failure phases"
+  check (expected.failures.size == 2 && expected.releasesDeferred) "failed drain did not defer release"
+  check (expected.failures.map (·.phase) == #[.quiesce, .drain]) "failure phases"
   check (expected.failures.all (·.resource == "gated")) "failure ownership"
   for task in rest do
     check ((← IO.ofExcept (← IO.wait task)) == expected) "concurrent close report mismatch"
   check ((← count.atomically get) == 1) "duplicate cleanup"
   check ((← scope.close) == expected) "repeat failed cleanup report"
+  check (!(← released.atomically get)) "dependencies released under unsettled work"
+  failDrain.atomically (set false)
+  (← scope.resumeClose).throwIfFailed
+  check (← released.atomically get) "deferred dependencies not released after recovery"
+  check ((← count.atomically get) == 1) "resume repeated quiesce"
+  check ((← scope.close).failures.isEmpty) "successful recovery was not idempotent"
 
 private def testAcquireCloseRace : IO Unit := do
   let scope ← Scope.new
@@ -157,9 +166,37 @@ private def testTasks : IO Unit := do
   let _ ← scope.spawn "failed worker" (throw <| IO.userError "worker failed") (pure ())
   check ((← scope.close).failures.size == 1) "task error was swallowed"
 
+private def testCheckedRecovery : IO Unit := do
+  let canDrain ← Std.Mutex.new false
+  let released ← Std.Mutex.new false
+  let result ← tryBuildManaged (α := Unit) fun scope => do
+    let _ ← scope.acquire "retained database" (pure { value := (), hooks := {
+      drain := do
+        unless ← canDrain.atomically get do throw <| IO.userError "owner still alive"
+      release := released.atomically (set true) } })
+    throw <| IO.userError "startup failed"
+  match result with
+  | .ok _ => throw <| IO.userError "checked build unexpectedly succeeded"
+  | .error failure =>
+    check failure.cleanup.releasesDeferred "checked startup lost deferred owner"
+    check (!(← released.atomically get)) "failed rollback released live dependency"
+    canDrain.atomically (set true)
+    (← failure.scope.resumeClose).throwIfFailed
+    check (← released.atomically get) "checked startup recovery did not release"
+  let scope ← Scope.new
+  let released ← Std.Mutex.new false
+  let _ ← scope.acquire "last" (pure { value := (), hooks := {
+    release := released.atomically (set true) } })
+  let _ ← scope.acquire "first" (pure { value := (), hooks := {
+    release := throw <| IO.userError "release error" } })
+  let report ← scope.close
+  check (report.failures.size == 1 && !report.releasesDeferred) "release error report"
+  check (← released.atomically get) "one failed release skipped independent cleanup"
+
 def main : IO Unit := do
   testComposition
   testRollback
+  testCheckedRecovery
   for _ in [:30] do
     testJoinedClose
     testAcquireCloseRace
