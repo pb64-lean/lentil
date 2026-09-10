@@ -193,10 +193,66 @@ private def testCheckedRecovery : IO Unit := do
   check (report.failures.size == 1 && !report.releasesDeferred) "release error report"
   check (← released.atomically get) "one failed release skipped independent cleanup"
 
+private def testDrainBarrier : IO Unit := do
+  for failedIndex in [:4] do
+    let scope ← Scope.new
+    let events ← Std.Mutex.new #[]
+    let failDrain ← Std.Mutex.new true
+    for index in [:4] do
+      let _ ← scope.acquire s!"r{index}" (pure { value := (), hooks := {
+        quiesce := do
+          emit events s!"r{index}.quiesce"
+          if index == 2 then throw <| IO.userError "quiesce error"
+        drain := do
+          emit events s!"r{index}.drain"
+          if index == failedIndex && (← failDrain.atomically get) then
+            throw <| IO.userError "drain error"
+        release := do
+          emit events s!"r{index}.release"
+          if index == 2 then throw <| IO.userError "release error" } })
+    let quiesced := #["r3.quiesce", "r2.quiesce", "r1.quiesce", "r0.quiesce"]
+    let drained := #["r3.drain", "r2.drain", "r1.drain", "r0.drain"]
+    let released := #["r3.release", "r2.release", "r1.release", "r0.release"]
+    let report ← scope.close
+    check (report.releasesDeferred && report.failures.size == 2) "drain barrier report"
+    check ((← eventsOf events) == quiesced ++ drained) "failed drain phase ordering"
+    events.atomically (set (#[] : Array String))
+    let retry ← scope.resumeClose
+    check (retry.releasesDeferred && retry.failures.size == 1) "repeated failed drain report"
+    check ((← eventsOf events) == drained) "failed resume repeated quiesce or released"
+    events.atomically (set (#[] : Array String))
+    failDrain.atomically (set false)
+    let finished ← scope.resumeClose
+    check (!finished.releasesDeferred && finished.failures.size == 1) "release error report"
+    check (finished.failures[0]!.phase == .release) "release failure phase"
+    check ((← eventsOf events) == drained ++ released) "resumed release order"
+    check ((← scope.close) == finished) "completed report changed"
+    check ((← eventsOf events) == drained ++ released) "completed hooks ran twice"
+  let scope ← Scope.new
+  let released ← Std.Mutex.new false
+  let _ ← scope.acquire "quiesce error" (pure { value := (), hooks := {
+    quiesce := throw <| IO.userError "quiesce error"
+    release := released.atomically (set true) } })
+  let report ← scope.close
+  check (!report.releasesDeferred && report.failures.size == 1) "quiesce-only failure report"
+  check (← released.atomically get) "quiesce error withheld safe release"
+
+private def testLargeScope : IO Unit := do
+  let scope ← Scope.new
+  let calls ← Std.Mutex.new (0 : Nat)
+  let count : IO Unit := calls.atomically do modify (· + 1)
+  for index in [:16384] do
+    let _ ← scope.acquire s!"resource{index}" (pure { value := (), hooks := {
+      quiesce := count, drain := count, release := count } })
+  (← scope.close).throwIfFailed
+  check ((← calls.atomically get) == 3 * 16384) "large scope hook count"
+
 def main : IO Unit := do
   testComposition
   testRollback
   testCheckedRecovery
+  testDrainBarrier
+  testLargeScope
   for _ in [:30] do
     testJoinedClose
     testAcquireCloseRace

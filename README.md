@@ -173,6 +173,16 @@ task failure/join tests, downstream generated contexts, and real process
 SIGINT/SIGTERM delivery. Run `lake build managed_test signal_fixture` in addition
 to the ordinary Lake developer checks.
 
+`Lentil.Cleanup` defines the command program interpreted by managed scopes.
+The interpreter constructs an erased execution certificate from hook outcomes.
+Kernel-checked theorems establish the drain barrier before every release
+invocation, deferred releases after drain errors, reverse registration order,
+and omission of quiesce on resumed attempts. The barrier covers execution
+prefixes, including a pending hook that never finishes. These contracts concern
+hook invocation and return order; each hook owns the correctness of its IO and
+its resource's drainage. `//lean/Lentil:cleanup_assurance` checks the principal
+theorem statements and their axiom dependencies.
+
 ## Source-checkout consumer setup
 
 Until registry releases are published, put a Lentil checkout next to the

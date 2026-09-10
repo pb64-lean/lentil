@@ -1,11 +1,8 @@
 import Std.Sync.Mutex
+import Lentil.Cleanup
 
 /-! Transport-independent ownership using ordinary IO and retained Lean tasks. -/
 namespace Lentil
-
-inductive CleanupPhase where
-  | quiesce | drain | release
-  deriving BEq, Repr, Inhabited
 
 structure CleanupFailure where
   resource : String
@@ -86,22 +83,20 @@ def acquire (scope : Scope) (name : String) (action : IO (Resource α)) : IO α 
     return resource.value
 
 private def clean (resources : Array (String × ResourceHooks)) (resume : Bool) : IO CloseReport := do
-  let mut failures := #[]
-  let mut drainFailed := false
-  for phase in #[CleanupPhase.quiesce, .drain, .release] do
-    if phase == .quiesce && resume then continue
-    if phase == .release && drainFailed then
-      return { failures, releasesDeferred := true }
-    for (name, hooks) in resources.reverse do
-      try
-        match phase with
-        | .quiesce => hooks.quiesce
-        | .drain => hooks.drain
-        | .release => hooks.release
-      catch error =>
-        failures := failures.push ⟨name, phase, error.toString⟩
-        if phase == .drain then drainFailed := true
-  return { failures }
+  let completed ← (Cleanup.program resources.toList resume).interpret fun action => do
+    try
+      let hooks := action.resource.2
+      match action.phase with
+      | .quiesce => hooks.quiesce
+      | .drain => hooks.drain
+      | .release => hooks.release
+      return none
+    catch error => return some error.toString
+  let result := completed.val
+  let failures := result.events.filterMap fun event =>
+    event.error.map fun error =>
+      { resource := event.action.resource.1, phase := event.action.phase, error : CleanupFailure }
+  return { failures := failures.toArray, releasesDeferred := result.releasesDeferred }
 
 private def closeImpl (scope : Scope) (resume : Bool) : IO CloseReport := do
   let (completion, owned) ← scope.state.atomically do

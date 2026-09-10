@@ -1,4 +1,4 @@
-load("@rules_lean//lean:defs.bzl", "lean_library")
+load("@rules_lean//lean:defs.bzl", "lean_assurance_test", "lean_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -13,9 +13,16 @@ lean_library(
 )
 
 lean_library(
+    name = "cleanup",
+    srcs = ["Cleanup.lean"],
+    strip_module_prefix = "lean",
+)
+
+lean_library(
     name = "managed",
     srcs = ["Managed.lean"],
     strip_module_prefix = "lean",
+    deps = [":cleanup"],
 )
 
 lean_library(
@@ -23,4 +30,32 @@ lean_library(
     srcs = ["Signals.lean"],
     strip_module_prefix = "lean",
     deps = [":managed"],
+)
+
+lean_assurance_test(
+    name = "cleanup_assurance",
+    policy_mode = "exact",
+    module_prefixes = ["Lentil.Cleanup"],
+    principal_theorems = [
+        "Lentil.Cleanup.release_barrier",
+        "Lentil.Cleanup.drain_failure_defers",
+        "Lentil.Cleanup.resume_skips_quiesce",
+        "Lentil.Cleanup.release_order",
+        "Lentil.Cleanup.dependent_before_dependency",
+    ],
+    principal_theorem_types = {
+        "Lentil.Cleanup.release_barrier": "∀ {α : Type} {resume : Bool} {before : List (Lentil.Cleanup.Event α)} {action : Lentil.Cleanup.Action α} {resources : List α}, Lentil.Cleanup.Invokes (Lentil.Cleanup.program resources resume) before action → action.phase = Lentil.CleanupPhase.release → ∃ quiet drained earlierReleases, before = quiet ++ drained ++ earlierReleases ∧ drained.map (·.action) = resources.reverse.map (Lentil.Cleanup.Action.mk Lentil.CleanupPhase.drain) ∧ ∀ event ∈ drained, event.error = none",
+        "Lentil.Cleanup.drain_failure_defers": "∀ {α : Type} {resume : Bool} {trace : List (Lentil.Cleanup.Event α)} {result : Lentil.Cleanup.Result α} {event : Lentil.Cleanup.Event α} {resources : List α}, Lentil.Cleanup.Executes (Lentil.Cleanup.program resources resume) trace result → event ∈ trace → event.action.phase = Lentil.CleanupPhase.drain → event.error.isSome = true → result.releasesDeferred = true ∧ ∀ e ∈ trace, e.action.phase ≠ Lentil.CleanupPhase.release",
+        "Lentil.Cleanup.resume_skips_quiesce": "∀ {α : Type} {before : List (Lentil.Cleanup.Event α)} {action : Lentil.Cleanup.Action α} {resources : List α}, Lentil.Cleanup.Invokes (Lentil.Cleanup.program resources true) before action → action.phase ≠ Lentil.CleanupPhase.quiesce",
+        "Lentil.Cleanup.release_order": "∀ {α : Type} {resume : Bool} {trace : List (Lentil.Cleanup.Event α)} {result : Lentil.Cleanup.Result α} {resources : List α}, Lentil.Cleanup.Executes (Lentil.Cleanup.program resources resume) trace result → result.releasesDeferred = false → Lentil.Cleanup.resourcesIn Lentil.CleanupPhase.release trace = resources.reverse",
+        "Lentil.Cleanup.dependent_before_dependency": "∀ {α : Type} {resume : Bool} {trace : List (Lentil.Cleanup.Event α)} {result : Lentil.Cleanup.Result α} {first : List α} {dependency : α} {middle : List α} {dependent : α} {last resources : List α}, Lentil.Cleanup.Executes (Lentil.Cleanup.program resources resume) trace result → result.releasesDeferred = false → resources = first ++ dependency :: middle ++ dependent :: last → Lentil.Cleanup.resourcesIn Lentil.CleanupPhase.release trace = last.reverse ++ dependent :: (middle.reverse ++ dependency :: first.reverse)",
+    },
+    allowed_axioms = ["propext", "Quot.sound"],
+    expected_unsafe_constants = [],
+    expected_partial_definitions = [],
+    expected_opaque_constants = [],
+    expected_implemented_by = {},
+    expected_extern_declarations = {},
+    expected_native_targets = [],
+    deps = [":cleanup"],
 )
