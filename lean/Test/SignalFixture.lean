@@ -6,5 +6,12 @@ def main : IO Unit := do
   app.use fun signals => do
     IO.println "READY"
     (← IO.getStdout).flush
-    while (← signals.poll).isNone do IO.sleep 5
+    repeat
+      if let some signal ← signals.poll then
+        IO.println s!"RECEIVED {signal}"
+        (← IO.getStdout).flush
+        break
+      IO.sleep 5
+    -- Hold the listeners until the test checks the handler and releases us.
+    discard (← IO.getStdin).getLine
   IO.println "CLOSED"

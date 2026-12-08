@@ -12,7 +12,6 @@ package «lentil» where
   keywords := #["dependency-injection", "metaprogramming", "bazel"]
   homepage := "https://github.com/pb64-lean/lentil"
   license := "Apache-2.0"
-  leanOptions := #[⟨`experimental.module, true⟩]
 
 @[default_target]
 lean_lib «Lentil» where

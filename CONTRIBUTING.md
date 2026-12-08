@@ -41,14 +41,16 @@ A passing Lake build does not replace Bazel validation. Bazel defines the
 release-shaped dependency graph, target boundaries, test environment, and
 toolchain used by the project.
 
-The committed module lockfile should not change during an ordinary edit. After
-an intentional `MODULE.bazel` or extension dependency change, refresh it
-explicitly and review the resulting diff:
+After changing module metadata or an extension dependency, refresh and
+verify the lockfile for each affected Bazel root. A toolchain upgrade
+affects both roots. Review the resulting diffs with the pin change.
 
 ```sh
 bazel mod graph --lockfile_mode=update
+bazel mod graph --lockfile_mode=error
 bazel build //... --lockfile_mode=error
 bazel test //... --lockfile_mode=error
+(cd integration/downstream && bazel mod graph --lockfile_mode=update)
 (cd integration/downstream && bazel mod graph --lockfile_mode=error)
 ```
 

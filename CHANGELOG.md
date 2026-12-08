@@ -36,3 +36,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Standalone Bazel and Lake project definitions, an archive-pinned public
   `rules_lean` dependency, Apache-2.0 licensing, and public contribution,
   security, and conduct documentation.
+
+### Changed
+
+- Bazel and Lake now use Lean 4.35.0. Bazel obtains the toolchain from the
+  unified `rules_lean` archive, and the `FromEnv` deriving handler uses Lean's
+  meta section for elaboration.
+- `Lentil.Signals` keeps SIGINT and SIGTERM listeners active through repeated
+  deliveries and stops both on resource release.

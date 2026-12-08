@@ -1,6 +1,7 @@
 module
 
 public import Lean
+public meta import Lean.Elab.Deriving.Basic
 
 public section
 
@@ -147,7 +148,7 @@ def tryLoadConfig (α : Type) [FromEnv α] [EnvPrefix α] :
   | .ok a => return .ok a
   | .errors es => return .error es
 
-section Deriving
+meta section Deriving
 open Lean Elab Command Term Meta PrettyPrinter
 
 /-- Convert a Lean field name to its environment-variable segment. -/

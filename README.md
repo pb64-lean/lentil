@@ -70,7 +70,7 @@ properties of a recipe or of the runtime resources it constructs.
 - Bazel or Bazelisk using [`.bazelversion`](.bazelversion) (currently Bazel
   8.5);
 - Nix, used by the repository's `rules_lean` toolchain; and
-- for editor support, the Lean toolchain named in
+- Lean 4.35.0 for Lake builds and editor support, as pinned in
   [`lean-toolchain`](lean-toolchain).
 
 Bazel is the authoritative build and test interface. The Lake project mirrors
@@ -163,9 +163,11 @@ the hooks remain retained for recovery. Consumers map this to their health proto
 
 The runtime can be imported alone as `Lentil.Managed` (`@lentil//:managed`),
 without the DI elaborator or transports. Optional `Lentil.Signals`
-(`@lentil//:signals`) owns libuv SIGINT/SIGTERM waiters through a resource and
-offers nonblocking `poll`; it spawns no blocked continuation tasks. POSIX signal
-delivery is tested on Linux; no Windows SIGTERM guarantee is made.
+(`@lentil//:signals`) records the first delivery of SIGINT and of SIGTERM.
+The nonblocking `poll` returns `none` until a signal arrives, then returns the
+signal number, preferring SIGINT when both have arrived. Both libuv listeners
+stay active for repeat signals until the managed resource's release hook stops them.
+SIGTERM delivery requires POSIX and is tested on Linux.
 
 Validation includes acquisition rollback, exact phased ordering, cleanup/body
 failure preservation, concurrent acquisition/close and repeated joined close,
@@ -196,35 +198,31 @@ local_path_override(module_name = "lentil", path = "../lentil")
 bazel_dep(name = "rules_lean", version = "0.1.0")
 archive_override(
     module_name = "rules_lean",
-    integrity = "sha256-R04+5hNuca2KRdLDQDnQ68hZYjpKcw6p6kz/aU/fmAc=",
-    strip_prefix = "rules_lean-fbc2dd0626da1dee86348ff4841798ea8c8cbb34",
+    integrity = "sha256-+mvsMahwFY5/WcxE89Gqskio6HCFi1XSWEZonNSISpo=",
+    strip_prefix = "rules_lean-9803f8057d142ca3d652a8ba30f91cc260d05acc",
     urls = [
-        "https://github.com/pb64-lean/rules_lean/archive/fbc2dd0626da1dee86348ff4841798ea8c8cbb34.tar.gz",
+        "https://github.com/pb64-lean/rules_lean/archive/9803f8057d142ca3d652a8ba30f91cc260d05acc.tar.gz",
     ],
 )
 
-lean = use_extension(
-    "@rules_lean//lean:extensions.bzl",
-    "lean",
-    dev_dependency = True,
-)
+lean = use_extension("@rules_lean//lean:extensions.bzl", "lean")
 lean.nix_toolchain(
     name = "lean4",
     attr = "lean4_upstream_std",
-    nix_file = "@rules_lean//:nixpkgs.nix",
-    nix_file_deps = ["@rules_lean//:nixpkgs.json"],
+    nix_file = "@rules_lean//nix:toolchain.nix",
+    nix_file_deps = [
+        "@rules_lean//nix:default.nix",
+        "@rules_lean//nix:lean-overlay.nix",
+        "@rules_lean//nix:sources.json",
+    ],
 )
 use_repo(lean, "lean4_toolchain")
-register_toolchains(
-    "@lean4_toolchain//:all",
-    dev_dependency = True,
-)
+register_toolchains("@lean4_toolchain//:all")
 ```
 
-The consuming root owns this development-only toolchain block and can replace
-the Nix toolchain with another `rules_lean` toolchain. Marking it as a
-development dependency keeps that choice from leaking if this consumer is
-itself used as a dependency; it remains active for the root module's builds.
+The consuming application owns its Lean 4.35.0 toolchain. A reusable library
+such as Lentil sets `dev_dependency = True` on both `use_extension` and
+`register_toolchains` to scope its toolchain to its own builds and tests.
 
 A minimal library target is:
 

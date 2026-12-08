@@ -24,7 +24,10 @@ def acquire : IO (Resource TerminationSignals) := do
   let mut pending := #[]
   try
     for signal in #[Std.Async.Signal.sigint, .sigterm] do
-      let waiter ← Std.Async.Signal.Waiter.mk signal false
+      -- Keep the watcher active until release. A one-shot watcher can stop in
+      -- its native callback while the release hook is stopping the same handle.
+      -- The single wait below still records just the first delivery.
+      let waiter ← Std.Async.Signal.Waiter.mk signal true
       waiters := waiters.push waiter
       pending := pending.push (← waiter.wait)
     let value := TerminationSignals.mk waiters pending
