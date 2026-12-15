@@ -6,7 +6,12 @@ package(default_visibility = ["//visibility:public"])
 lean_test(
     name = "managed_test",
     size = "small",
-    srcs = ["ManagedTest.lean"],
+    srcs = [
+        "ManagedRegistration.lean",
+        "ManagedTest.lean",
+        "OrdinaryRegistration.lean",
+        "SharedFactory.lean",
+    ],
     strip_module_prefix = "lean",
     deps = ["//lean:lentil"],
 )

@@ -1,6 +1,13 @@
 import Lentil
+import Test.OrdinaryRegistration
+import Test.ManagedRegistration
 
 open Lentil
+
+-- The ordinary registration must not hide the imported managed registration.
+/-- error: [lentil] managed resources require make_managed_context -/
+#guard_msgs in
+make_context Unowned
 
 private def check (condition : Bool) (message : String) : IO Unit :=
   unless condition do throw <| IO.userError message
@@ -40,20 +47,13 @@ initialize compositionEvents : Events ← Std.Mutex.new #[]
   return { value := ⟨db⟩, hooks := resource.hooks }
 
 validate_beans
+namespace Demo
+@[lentil] def tryBuild : Nat := 17
 make_managed_context Context
+end Demo
 
 /-- error: [lentil] managed resources require make_managed_context -/
 #guard_msgs in
-make_context Unowned
-
-/--
-error: overloaded, errors
-  [lentil] managed resources require make_managed_context
-
-  elaboration function for `Lentil.wireTerm` has not been implemented
-    wire Endpoint
--/
-#guard_msgs (whitespace := lax) in
 def leaking : IO Endpoint := wire Endpoint
 
 structure Broken where value : Nat
@@ -62,15 +62,21 @@ structure Broken where value : Nat
 make_managed_context BrokenContext
 
 private def testComposition : IO Unit := do
-  let app ← Context.build
+  let app ← Demo.Context.build
+  check (app.value.tryBuild_2 == 17) "managed builder name collided with a field"
   check (app.value.endpoint.database.name == "db") "managed dependency wiring"
   let endpoint : Endpoint := Lentil.get app.value
   check (endpoint.database.name == "db") "typed managed access"
+  let ordinary : Resource (IO.Ref Bool) := Lentil.get app.value
+  let managed : IO.Ref Bool := Lentil.get app.value
+  check (!(← managed.get)) "imported managed value released before close"
   check (!(← app.scope.health).ready && (← app.scope.health).live) "startup health"
   app.scope.markReady
   check (← app.scope.health).ready "ready health"
   let report ← app.close
   check report.failures.isEmpty "normal cleanup"
+  check ((← managed.get) && !(← ordinary.value.get)) "incorrect imported resource ownership"
+  ordinary.hooks.release
   check ((← eventsOf compositionEvents) == #["db.acquire", "endpoint.acquire",
     "endpoint.quiesce", "db.quiesce", "endpoint.drain", "db.drain",
     "endpoint.release", "db.release"]) "phase/dependency ordering"
@@ -78,6 +84,9 @@ private def testComposition : IO Unit := do
   check ((← app.close) == report) "idempotent report"
   expectFailure (app.scope.markReady) "cannot mark"
   expectFailure (app.scope.acquire "late" (tracked compositionEvents "late")) "cannot acquire"
+  match ← Demo.Context.tryBuild with
+  | .ok checked => (← checked.close).throwIfFailed
+  | .error failure => throw failure.error
 
 private def testRollback : IO Unit := do
   compositionEvents.atomically (set (#[] : Array String))
@@ -164,7 +173,9 @@ private def testTasks : IO Unit := do
   check (← finished.atomically get) "worker did not finish"
   let scope ← Scope.new
   let _ ← scope.spawn "failed worker" (throw <| IO.userError "worker failed") (pure ())
-  check ((← scope.close).failures.size == 1) "task error was swallowed"
+  let report ← scope.close
+  check (!report.releasesDeferred && report.failures.map (·.phase) == #[.release])
+    "a joined task failure should be reported during release"
 
 private def testCheckedRecovery : IO Unit := do
   let canDrain ← Std.Mutex.new false

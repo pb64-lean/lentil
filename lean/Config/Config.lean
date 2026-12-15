@@ -82,14 +82,47 @@ instance [EnvValue α] : EnvValue (Array α) where
 instance [EnvValue α] : EnvValue (List α) where
   parse s := return (← EnvValue.parse (α := Array α) s).toList
 
+-- Loaders are ordinary String → IO functions. Scope reports to the calling
+-- thread so nested loads, record updates, and concurrent runs stay independent.
+-- A missing report means an untracked custom result, which we must preserve.
+private initialize presence : IO.Ref (Std.HashMap UInt64 (Option Bool)) ← IO.mkRef {}
+
+private def reportPresence (present : Bool) : BaseIO Unit := do
+  let tid ← IO.getTID
+  presence.modify (·.modify tid fun previous => some (previous.getD false || present))
+
 /-- Read and parse `key`, returning `none` when the variable is absent. -/
 def readValue [EnvValue α] (key : String) : IO (Option (Validated α)) := do
-  match ← IO.getEnv key with
+  let raw ← IO.getEnv key
+  reportPresence raw.isSome
+  match raw with
   | none => return none
   | some raw =>
     match EnvValue.parse (α := α) raw with
     | .ok a => return some (.ok a)
     | .error msg => return some (.errors #[s!"{key}: {msg}"])
+
+/-- A field may validate successfully without reading any supplied variable.
+Track presence separately, including when parsing or validation fails. -/
+structure EnvRead (α : Type) where
+  present : Bool
+  result : Validated α
+
+/-- Observe the keys a loader reads and propagate their presence to its caller. -/
+def EnvRead.capture (load : IO (Validated α)) : IO (EnvRead α) := do
+  let tid ← IO.getTID
+  let parent ← presence.modifyGet fun states => (states[tid]?, states.insert tid none)
+  let (result, present) ← tryFinally' load fun _ => do
+    let found ← presence.modifyGet fun states =>
+      (states[tid]?.join.getD true, states.alter tid fun _ => parent)
+    reportPresence found
+    return found
+  return ⟨present, result⟩
+
+private def EnvRead.report (load : IO (EnvRead α)) : IO (Validated α) := do
+  let r ← load
+  reportPresence r.present
+  return r.result
 
 /-- Load `α` from variables beneath a caller-supplied prefix. -/
 class FromEnv (α : Type) where
@@ -103,6 +136,27 @@ class EnvPrefix (α : Type) where
 class EnvField (α : Type) where
   read : (key : String) → IO (Validated α)
   readWithDefault : (key : String) → (dflt : α) → IO (Validated α)
+
+/-- Build a loader that reports whether any of its keys were present. -/
+@[instance_reducible] def FromEnv.tracked (load : String → IO (EnvRead α)) : FromEnv α where
+  ofEnv pfx := EnvRead.report (load pfx)
+
+/-- Build a field reader that reports presence even when using a default. -/
+@[instance_reducible] def EnvField.tracked
+    (load : String → Option α → IO (EnvRead α)) : EnvField α where
+  read key := EnvRead.report (load key none)
+  readWithDefault key dflt := EnvRead.report (load key (some dflt))
+
+/-- Read a field and propagate its presence to enclosing structures. -/
+def EnvField.readTracked [EnvField α] (key : String) (dflt : Option α) : IO (EnvRead α) :=
+  EnvRead.capture (dflt.elim (read key) (readWithDefault key))
+
+/-- While deciding a nested default, observe each field separately so that an
+untracked custom field still counts as present even when its siblings are absent. -/
+def EnvField.readDerived [EnvField α] (key : String) (dflt : Option α) : IO (Validated α) := do
+  if (← presence.get).contains (← IO.getTID) then
+    return (← readTracked key dflt).result
+  dflt.elim (read key) (readWithDefault key)
 
 instance (priority := 1000) [EnvValue α] : EnvField α where
   read key := do
@@ -129,9 +183,8 @@ instance (priority := 1100) [EnvValue α] : EnvField (Option α) where
 instance (priority := 900) [FromEnv α] : EnvField α where
   read key := FromEnv.ofEnv (key ++ "_")
   readWithDefault key dflt := do
-    match ← FromEnv.ofEnv (α := α) (key ++ "_") with
-    | .ok a => return .ok a
-    | .errors _ => return .ok dflt
+    let child ← EnvRead.capture (FromEnv.ofEnv (α := α) (key ++ "_"))
+    return if child.present then child.result else .ok dflt
 
 /-- Load `α` using its `EnvPrefix`, throwing one aggregated `IO.Error`. -/
 def loadConfig (α : Type) [FromEnv α] [EnvPrefix α] : IO α := do
@@ -214,14 +267,11 @@ private def mkFromEnvInstance (declName : Name) : CommandElabM Bool := do
     let f := fields[i]!
     let v := mkIdent (Name.mkSimple s!"__field_{f.getString!}")
     let key := Syntax.mkStrLit (screamingSnake f.getString!)
-    stmts := stmts.push <| ←
-      match defaults[i]! with
-      | some dflt =>
-        `(Lean.Parser.Term.doSeqItem|
-            let $v ← EnvConfig.EnvField.readWithDefault (pfx ++ $key) $dflt)
-      | none =>
-        `(Lean.Parser.Term.doSeqItem|
-            let $v ← EnvConfig.EnvField.read (pfx ++ $key))
+    let dflt ← match defaults[i]! with
+      | some d => `(some $d)
+      | none => `(none)
+    stmts := stmts.push <| ← `(Lean.Parser.Term.doSeqItem|
+      let $v ← EnvConfig.EnvField.readDerived (pfx ++ $key) $dflt)
     vals := vals.push v
   -- `Ctor <$> v₁ <*> v₂ <*> …`, which accumulates errors across all fields.
   let app ←
@@ -232,10 +282,11 @@ private def mkFromEnvInstance (declName : Name) : CommandElabM Bool := do
       for w in vs do
         a ← `($a <*> $w)
       pure a
-  stmts := stmts.push (← `(Lean.Parser.Term.doSeqItem| return $app))
+  -- The fields already reported their own lookups. An empty structure reads no keys.
+  stmts := stmts.push (← `(Lean.Parser.Term.doSeqItem| return ⟨false, $app⟩))
   elabCommand <| ← `(command|
-    instance : EnvConfig.FromEnv $ty where
-      ofEnv pfx := do $[$stmts]*)
+    instance : EnvConfig.FromEnv $ty :=
+      EnvConfig.FromEnv.tracked fun pfx => do $[$stmts]*)
   return true
 
 initialize

@@ -109,11 +109,16 @@ For a normal scalar or collection field:
 Independent field errors accumulate in declaration order. Nested structures
 also accumulate errors from their fields.
 
-There is one current nested-default limitation: when a nested structure field
-has a default, any validation failure while reading that nested structure
-selects the whole default. It does not distinguish missing variables from
-present-but-invalid variables. Define a custom `EnvField` instance when an
-application needs a different policy.
+If a nested field has a default, the loader uses that whole value when all
+the child's environment variables are absent. This also applies when the
+child could be built entirely from its own defaults. Any supplied key, even
+an empty string or a key several levels deep, triggers normal child validation.
+
+For example, give `ServiceConfig.database` the default
+`{ host := "localhost", port := 6432 }`. With both database variables absent,
+the service uses that value. Setting only `APP_DATABASE_HOST` selects the
+supplied host and the child's default port of `5432`. Setting only
+`APP_DATABASE_PORT=bad` reports both the missing host and the invalid port.
 
 Structure defaults used by `FromEnv` must be self-contained. A default that
 refers to an earlier structure field is rejected because environment fields
@@ -164,6 +169,21 @@ or default behavior. Implement `FromEnv` directly when a whole type cannot be
 described by the structure derivation. These are ordinary typeclasses, so
 instance priority determines how an application-specific implementation
 interacts with the built-ins.
+
+Calls to `readValue` and derived loaders on the same thread automatically
+contribute to a nested default decision. Once a call finds a supplied key,
+later missing keys cannot undo that observation.
+
+For custom lookups such as direct calls to `IO.getEnv` or work on another
+thread, use `EnvField.tracked` or `FromEnv.tracked` to return an `EnvRead` with
+a `present` flag and a validation `result`. Set `present` whenever any consumed
+key exists, even if decoding fails. The loader treats an untracked custom
+result as present, so a parent default cannot hide a custom validation error.
+
+Record updates such as `{ inst with ofEnv := load }` and
+`{ inst with read := readField }` also apply to nested reads. An override
+that supplies no presence information follows the same rule as any other
+untracked loader.
 
 ## Lentil integration
 

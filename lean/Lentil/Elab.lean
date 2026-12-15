@@ -83,12 +83,17 @@ private def parseConfigArgs (stx : Syntax) : AttrM (String × Nat) := do
     | none => pure (eval_prio default)
   pure (envPrefix.getString, priority)
 
+private structure InstanceParam where
+  position : Nat
+  name : Name
+  type : Expr
+
 private structure Recipe where
   decl : Name
   provides : Expr
   deps : Array Expr
   depNames : Array Name
-  passThrough : Array (Name × BinderInfo × Expr)
+  passThrough : Array InstanceParam
   effectful : Bool
   component : Bool
 
@@ -104,11 +109,11 @@ private def analyzeDef (decl : Name) : MetaM Recipe := do
   let mut ty := ci.type
   let mut deps := #[]
   let mut depNames := #[]
-  let mut pass := #[]
+  let mut pass : Array InstanceParam := #[]
   while ty.isForall do
     let .forallE n domain body bi := ty | unreachable!
     if bi == .instImplicit then
-      pass := pass.push (n, bi, domain)
+      pass := pass.push ⟨deps.size + pass.size, n, domain⟩
       ty := body.instantiate1 (mkBVar 0)
     else if bi == .default && !n.isAnonymous then
       unless !domain.hasLooseBVars && !domain.hasFVar && !domain.hasMVar do
@@ -177,18 +182,22 @@ private def mkRecipeValue (r : Recipe) (pass depValues : Array Expr) : MetaM Exp
         depIdx := depIdx + 1
     pure <| mkAppN (mkConst r.decl) values
   else
-    pure <| mkAppN (mkConst r.decl) (pass ++ depValues)
+    -- Reinsert instances from left to right at their original binder positions.
+    let mut args := depValues
+    for param in r.passThrough, value in pass do
+      args := args.insertIdx! param.position value
+    pure <| mkAppN (mkConst r.decl) args
 
 private def generatedName (stem : String) (decl : Name) : Name :=
-  `Lentil |>.append (.str .anonymous s!"{stem}_{decl.toString.replace "." "_"}")
+  `Lentil ++ decl.appendBefore s!"{stem}_"
 
 private def generateInstance (origin : Name) (r : Recipe) (prio : Nat)
     (compileInstance := false) : MetaM Name := do
   let instName := generatedName "instBean" origin
   let rec addPass (i : Nat) (passVals : Array Expr) (k : Array Expr → MetaM Expr) : MetaM Expr := do
     if h : i < r.passThrough.size then
-      let (n, bi, ty) := r.passThrough[i]
-      withLocalDecl n bi ty fun fv =>
+      let ⟨_, n, ty⟩ := r.passThrough[i]
+      withLocalDecl n .instImplicit ty fun fv =>
         withNewLocalInstance ty.getAppFn.constName! fv <| addPass (i + 1) (passVals.push fv) k
     else k passVals
   let _ ← addPass 0 #[] fun passVals => do
@@ -343,56 +352,88 @@ private def sameType (a b : Expr) : MetaM Bool := isDefEq a b
 private def providersFor (infos : Array BeanInfo) (ty : Expr) : MetaM (Array BeanInfo) := do
   infos.filterM fun i => sameType i.provides ty
 
-private def selectProvider (infos : Array BeanInfo) (ty : Expr) : MetaM (Option BeanInfo) := do
+private def selectProvider (infos : Array BeanInfo) (ty : Expr) : MetaM BeanInfo := do
   let candidates ← providersFor infos ty
-  if candidates.isEmpty then return none
+  if candidates.isEmpty then
+    throwError "[lentil] no registered bean provides {ty}; add `@[lentil]` or import its module"
   let maxPrio := candidates.foldl (fun n i => max n i.priority) 0
   let winners := candidates.filter (·.priority == maxPrio)
   if winners.size != 1 then
     throwError "[lentil] ambiguous bean for {ty}: {winners.map (·.source)} all have priority {maxPrio}"
-  pure winners[0]?
+  pure winners[0]!
 
-private partial def validateType (infos : Array BeanInfo) (ty : Expr)
-    (path : Array Expr := #[]) : MetaM Unit := do
-  if ← path.anyM (sameType ty) then
-    throwError "[lentil] dependency cycle while resolving {ty}"
-  if let some info ← selectProvider infos ty then
-    for dep in info.deps do validateType infos dep (path.push ty)
-  else
-    throwError "[lentil] no registered bean provides {ty}; add `@[lentil]` or import its module"
+private structure Plan where
+  ordered : Array BeanInfo := #[]
+  completed : NameSet := {}
 
-private def validateAll : CommandElabM Unit := liftTermElabM do
+-- The same factory can be registered independently as ordinary and managed
+-- by two imports. Their provider identifiers differ even when their sources agree.
+private partial def visitProvider (infos : Array BeanInfo) (info : BeanInfo)
+    (plan : Plan) (active : NameSet := {}) : MetaM Plan := do
+  if plan.completed.contains info.inst then return plan
+  if active.contains info.inst then
+    throwError "[lentil] dependency cycle while resolving {info.provides}"
+  let active := active.insert info.inst
+  let mut plan := plan
+  for dep in info.deps do
+    plan ← visitProvider infos (← selectProvider infos dep) plan active
+  return { ordered := plan.ordered.push info, completed := plan.completed.insert info.inst }
+
+private def planAll : CommandElabM (Array BeanInfo) := liftTermElabM do
   let infos := beanExt.getState (← getEnv)
-  for info in infos do validateType infos info.provides
+  let mut plan : Plan := {}
+  for info in infos do
+    if (← selectProvider infos info.provides).inst == info.inst then
+      plan ← visitProvider infos info plan
+  return plan.ordered
 
 /-- Validate every registered recipe visible at this composition root. -/
 syntax (name := validateBeansCmd) "validate_beans" : command
 elab_rules : command
-  | `(validate_beans) => validateAll
+  | `(validate_beans) => discard planAll
 
 private def fieldBase (info : BeanInfo) : Name :=
   Name.mkSimple <| match info.kind with
     | .factory => info.source.getString!
     | .component | .configuration _ => lowerFirst info.provides.constName!.getString!
 
-private def uniqueFieldNames (infos : Array BeanInfo) : Array Name := Id.run do
-  let mut used : Std.HashMap Name Nat := {}
+private def uniqueFieldNames (infos : Array BeanInfo) (reserved : NameSet) : Array Name := Id.run do
+  let bases := infos.map fieldBase
+  let natural := NameSet.ofList bases.toList
+  let mut used := reserved
   let mut out := #[]
-  for info in infos do
-    let base := fieldBase info
-    let count := used.getD base 0
-    used := used.insert base (count + 1)
-    out := out.push <| if count == 0 then base else base.appendAfter s!"_{count + 1}"
+  for base in bases do
+    let mut field := base
+    let mut suffix := 2
+    -- A generated suffix must not take a later provider's own name.
+    while used.contains field || (field != base && natural.contains field) do
+      field := base.appendIndexAfter suffix
+      suffix := suffix + 1
+    used := used.insert field
+    out := out.push field
   return out
 
-private partial def orderProvider (infos : Array BeanInfo) (ty : Expr)
-    (out : Array BeanInfo := #[]) : MetaM (Array BeanInfo) := do
-  if ← out.anyM fun info => sameType info.provides ty then return out
-  let some info ← selectProvider infos ty
-    | throwError "[lentil] generated contexts require a registered bean for {ty}"
-  let mut ordered := out
-  for dep in info.deps do ordered ← orderProvider infos dep ordered
-  pure <| ordered.push info
+private def reservedFields (ctx : Ident) (managed : Bool) : NameSet :=
+  -- Builders and declarations Lean generates for the context structure.
+  let shortName := Name.mkSimple ctx.getId.eraseMacroScopes.getString!
+  let names := NameSet.ofList [shortName, `build, `mk, `rec, `recOn, `casesOn, `noConfusion,
+    `noConfusionType, `ctorIdx, `_sizeOf_1, `_sizeOf_inst]
+  if managed then names.insert `tryBuild else names
+
+-- Fresh scopes avoid capturing names. Lean treats binders starting with "__"
+-- as implementation details, so class-valued beans do not become local instances.
+private def valueIdsFor (plan : Array BeanInfo) : CoreM (Array Ident) :=
+  plan.mapM fun _ => return mkIdent (← mkFreshUserName `__bean)
+
+-- Context declarations are elaborated separately. Reuse the registered type
+-- so earlier fields cannot supply new instances for its implicit arguments.
+local syntax "provided_type% " ident : term
+
+elab_rules : term
+  | `(provided_type% $inst:ident) => do
+    let some info := (beanExt.getState (← getEnv)).find? (·.inst == inst.getId)
+      | throwError "[lentil] unknown bean `{inst}`"
+    return info.provides
 
 /-- Generate a singleton-sharing context structure and its `build` action. -/
 syntax (name := makeContextCmd) "make_context" ident : command
@@ -401,21 +442,18 @@ syntax (name := makeContextCmd) "make_context" ident : command
 syntax (name := makeManagedContextCmd) "make_managed_context" ident : command
 
 private def elaborateContext (ctx : Ident) (managed : Bool) : CommandElabM Unit := do
-      validateAll
-      let infos := beanExt.getState (← getEnv)
-      let winners ← liftTermElabM <| infos.filterM fun info => do
-        return (← selectProvider infos info.provides).any (·.inst == info.inst)
-      let selected ← liftTermElabM do
-        let mut ordered := #[]
-        for winner in winners do ordered ← orderProvider infos winner.provides ordered
-        pure ordered
-      let fields := uniqueFieldNames selected
+      -- A quoted declaration name may already refer to a global constant.
+      -- Drop that resolution while keeping the macro scopes of the new name.
+      let ctx := mkIdentFrom ctx ctx.getId
+      let selected ← planAll
+      let fields := uniqueFieldNames selected (reservedFields ctx managed)
       if !managed && selected.any (·.managed) then
         throwError "[lentil] managed resources require make_managed_context"
-      let types ← liftTermElabM <| selected.mapM fun i => PrettyPrinter.delab i.provides
+      let types ← selected.mapM fun info => `(provided_type% $(mkIdent info.inst))
       let fieldIds := fields.map mkIdent
       elabCommand (← `(structure $ctx where $[$fieldIds:ident : $types:term]* ))
       let ctxName ← liftCoreM <| resolveGlobalConstNoOverload ctx
+      let valueIds ← liftCoreM <| valueIdsFor selected
       let mut apps : Array Term := #[]
       for h : i in *...selected.size do
         let info := selected[i]
@@ -423,19 +461,18 @@ private def elaborateContext (ctx : Ident) (managed : Bool) : CommandElabM Unit 
         for dep in info.deps do
           let j? ← liftTermElabM <| selected.findIdxM? fun p => sameType p.provides dep
           let j := j?.getD selected.size
-          unless j < fieldIds.size do throwError "[lentil] internal dependency planning error"
-          depTerms := depTerms.push fieldIds[j]!
+          unless j < valueIds.size do throwError "[lentil] internal dependency planning error"
+          depTerms := depTerms.push valueIds[j]!
         if info.kind.isComponent then
           let names := info.depNames.map mkIdent
           apps := apps.push (← `({ $[$names:ident := $depTerms:term],* }))
         else
           let recipe := mkCIdent info.recipe
           apps := apps.push (← `($recipe:ident $depTerms:term*))
-      let valueIds := fields.map mkIdent
       let scopeId := mkIdent (← liftCoreM <| mkFreshUserName `scope)
       let mut body : Term ← `(pure ({ $[$fieldIds:ident := $valueIds:ident],* } : $ctx))
       for i in List.range selected.size |>.reverse do
-        let id := fieldIds[i]!
+        let id := valueIds[i]!
         let app := apps[i]!
         let ty := types[i]!
         if selected[i]!.managed then
@@ -443,46 +480,34 @@ private def elaborateContext (ctx : Ident) (managed : Bool) : CommandElabM Unit 
           body ← `(do let $id:ident : $ty ← Scope.acquire $scopeId $label $app; $body:term)
         else if selected[i]!.effectful then body ← `(do let $id:ident : $ty ← $app:term; $body:term)
         else body ← `(do let $id:ident : $ty := $app:term; $body:term)
-      let buildName := mkIdent (ctxName ++ `build)
+      -- Use the declaration's original namespace and preserve any macro scopes.
+      let buildName := mkIdentFrom ctx (ctx.getId ++ `build)
       if managed then
         elabCommand (← `(def $buildName : IO (Application $ctx) :=
           buildManaged (fun $scopeId => $body)))
-        let tryBuildName := mkIdent (ctxName ++ `tryBuild)
+        let tryBuildName := mkIdentFrom ctx (ctx.getId ++ `tryBuild)
         elabCommand (← `(def $tryBuildName : IO (Except BuildFailure (Application $ctx)) :=
           tryBuildManaged (fun $scopeId => $body)))
       else
         elabCommand (← `(def $buildName : IO $ctx := $body))
       for h : i in *...selected.size do
         let ty := types[i]!
-        let accessor := mkIdent (ctxName ++ fields[i]!)
+        let accessor := mkCIdent (ctxName ++ fields[i]!)
         elabCommand (← `(instance : Has $ctx $ty := ⟨$accessor⟩))
 
-elab "make_context" ctx:ident : command => elaborateContext ctx false
-elab "make_managed_context" ctx:ident : command => elaborateContext ctx true
+elab_rules : command
+  | `(make_context $ctx:ident) => elaborateContext ctx false
+  | `(make_managed_context $ctx:ident) => elaborateContext ctx true
 
 /-- Construct one registered bean and its dependency closure as an `IO` action. -/
-syntax (name := wireTerm) "wire" term : term
-
-private partial def collectPlan (infos : Array BeanInfo) (ty : Expr)
-    (out : Array BeanInfo := #[]) (path : Array Expr := #[]) : MetaM (Array BeanInfo) := do
-  if ← out.anyM fun i => sameType i.provides ty then return out
-  if ← path.anyM (sameType ty) then throwError "[lentil] dependency cycle while wiring {ty}"
-  let some info ← selectProvider infos ty
-    | throwError "[lentil] `wire` requires a registered bean for {ty}"
-  let mut result := out
-  for dep in info.deps do result ← collectPlan infos dep result (path.push ty)
-  pure <| result.push info
-
-elab "wire" tyStx:term : term => do
+elab (name := wireTerm) "wire" tyStx:term : term => do
   let ty ← Term.elabType tyStx
   let infos := beanExt.getState (← getEnv)
-  validateType infos ty
-  let plan ← collectPlan infos ty
+  let plan := (← visitProvider infos (← selectProvider infos ty) {}).ordered
   if plan.any (·.managed) then
     throwError "[lentil] managed resources require make_managed_context"
-  let names := uniqueFieldNames plan
-  let ids := names.map mkIdent
-  let types ← plan.mapM fun i => PrettyPrinter.delab i.provides
+  let ids ← valueIdsFor plan
+  let types ← plan.mapM fun info => Term.exprToSyntax info.provides
   let mut apps : Array Term := #[]
   for h : i in *...plan.size do
     let info := plan[i]

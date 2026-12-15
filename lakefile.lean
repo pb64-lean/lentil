@@ -24,7 +24,8 @@ lean_exe «lentil_test» where
 
 lean_lib «LentilTestFixtures» where
   srcDir := "lean"
-  roots := #[`Test.LentilConfigFixture]
+  roots := #[`Test.LentilConfigFixture, `Test.SharedFactory,
+    `Test.OrdinaryRegistration, `Test.ManagedRegistration]
 
 lean_lib «Config» where
   srcDir := "lean"

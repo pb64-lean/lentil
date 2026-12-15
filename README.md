@@ -122,6 +122,10 @@ and `Has` access expose the underlying `T`, not `Resource T`. Plain recipes
 may depend on managed ones in this plan. Managed recipes deliberately have no
 `Bean` instance, and unmanaged plans reject a managed dependency closure.
 
+If separate imports register the same factory with `@[lentil]` and
+`@[lentil_managed]`, a managed context calls it once for each registration.
+The caller owns the ordinary `Resource T`. The scope owns the managed `T`.
+
 Construction is dependency-first and singleton-sharing. Failed construction
 rolls back all resources already registered, including when a subsequent plain
 recipe fails. Each resource-producing action must clean any partial acquisition
@@ -152,7 +156,8 @@ Hooks must terminate; this library intentionally cannot force a blocked resource
 to finish or claim it has drained after abandoning its task.
 
 `Scope.spawn name action stop` retains a normal Lean IO task, invokes the
-cooperative stop action during quiesce, and joins/reports it during drain.
+cooperative stop action during quiesce, and joins the task during drain.
+It reports task failures during release, once all drains have succeeded.
 `stop` must actually unblock the task: cancelling a task does not interrupt
 arbitrary blocking IO. No new scheduler, timeout runtime, or transport is added.
 
@@ -261,7 +266,11 @@ require «lentil» from "../lentil"
 
 Annotate a definition to register its result type. Named explicit parameters
 are dependencies, and instance-implicit parameters continue to be resolved by
-Lean's typeclass system:
+Lean's typeclass system. `Bean.make`, `wire`, and context builders pass both
+kinds of arguments in their declared order. A bean of class type supplies
+explicit dependencies without shadowing the ambient instance. Instances
+already part of a bean's type stay fixed. For example, a `BEq Nat` bean
+cannot change the equality used by a registered `Std.HashMap Nat Nat`.
 
 ```lean
 @[lentil] def repository (config : Config) : Repository := ⟨config⟩
@@ -316,6 +325,14 @@ not in generated singleton plans.
 - a `Name` structure containing every selected registered bean;
 - `Name.build : IO Name`, which constructs and shares the values; and
 - `Has Name T` instances for typed access with `Lentil.get`.
+
+Builders live in the context's namespace. When a macro introduces a context
+name, its builders and `Has` instances use the same hygienic name.
+
+If a field name conflicts with the context's short name, a builder, a
+Lean-generated declaration, or an earlier field, Lentil adds a numeric suffix
+starting at `_2`. It skips names used by other providers, so two `fetch`
+recipes and a `fetch_2` recipe get `fetch`, `fetch_3`, and `fetch_2`.
 
 ```lean
 make_context AppContext

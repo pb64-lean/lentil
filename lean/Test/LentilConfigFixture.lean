@@ -10,3 +10,5 @@ structure FoobarConfig where
 @[lentil_config "high" 1200]
 structure PriorityConfig where
   value : Nat := 11
+
+@[lentil 1100] def priorityFallback : PriorityConfig := ⟨22⟩
