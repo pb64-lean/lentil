@@ -39,6 +39,19 @@ lean_exe «managed_test» where
   srcDir := "lean"
   root := `Test.ManagedTest
 
+lean_exe «acquire_close_test» where
+  srcDir := "lean"
+  root := `Lentil.ManagedTest
+
+target signalActions pkg : System.FilePath := do
+  let src ← inputTextFile (pkg.dir / "lean" / "Lentil" / "signal_actions.c")
+  buildLeanO (pkg.buildDir / "signal_actions.o") src
+
+lean_lib «LentilSignals» where
+  srcDir := "lean"
+  roots := #[`Lentil.Signals]
+  moreLinkObjs := #[signalActions]
+
 lean_exe «signal_fixture» where
   srcDir := "lean"
   root := `Test.SignalFixture

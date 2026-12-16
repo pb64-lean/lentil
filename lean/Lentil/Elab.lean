@@ -83,17 +83,12 @@ private def parseConfigArgs (stx : Syntax) : AttrM (String × Nat) := do
     | none => pure (eval_prio default)
   pure (envPrefix.getString, priority)
 
-private structure InstanceParam where
-  position : Nat
-  name : Name
-  type : Expr
-
 private structure Recipe where
   decl : Name
   provides : Expr
   deps : Array Expr
   depNames : Array Name
-  passThrough : Array InstanceParam
+  passThrough : Array Nat
   effectful : Bool
   component : Bool
 
@@ -109,20 +104,19 @@ private def analyzeDef (decl : Name) : MetaM Recipe := do
   let mut ty := ci.type
   let mut deps := #[]
   let mut depNames := #[]
-  let mut pass : Array InstanceParam := #[]
+  let mut pass := #[]
   while ty.isForall do
     let .forallE n domain body bi := ty | unreachable!
     if bi == .instImplicit then
-      pass := pass.push ⟨deps.size + pass.size, n, domain⟩
-      ty := body.instantiate1 (mkBVar 0)
+      pass := pass.push (deps.size + pass.size)
     else if bi == .default && !n.isAnonymous then
       unless !domain.hasLooseBVars && !domain.hasFVar && !domain.hasMVar do
         throwError "[lentil] dependency types must be closed"
       deps := deps.push domain
       depNames := depNames.push n
-      ty := body.instantiate1 (mkBVar 0)
     else
       break
+    ty := body
   let (effectful, provides) := unwrapIO ty
   unless !provides.hasLooseBVars && !provides.hasFVar && !provides.hasMVar do
     throwError "[lentil] provided types must be closed and monomorphic"
@@ -140,7 +134,7 @@ private def analyzeStructure (decl : Name) : MetaM Recipe := do
   let mut deps := #[]
   let mut names := #[]
   for field in fields do
-    if (getDefaultFnForField? env decl field).isNone then
+    if (getEffectiveDefaultFnForField? env decl field).isNone then
       let some projection := getProjFnForField? env decl field
         | throwError "[lentil] cannot resolve structure field `{decl}.{field}`"
       let .forallE _ _ fieldTy _ := (← getConstInfo projection).type
@@ -148,12 +142,12 @@ private def analyzeStructure (decl : Name) : MetaM Recipe := do
       unless !fieldTy.hasLooseBVars && !fieldTy.hasFVar && !fieldTy.hasMVar do
         throwError "[lentil] dependency types must be closed"
       deps := deps.push fieldTy
-      names := names.push field.getString!
+      names := names.push field
   pure {
     decl := iv.ctors[0]!
     provides := mkConst decl
     deps
-    depNames := names.map Name.mkSimple
+    depNames := names
     passThrough := #[]
     effectful := false
     component := true
@@ -162,30 +156,45 @@ private def analyzeStructure (decl : Name) : MetaM Recipe := do
 private def analyzeRecipe (decl : Name) : MetaM Recipe := do
   if isStructure (← getEnv) decl then analyzeStructure decl else analyzeDef decl
 
+private def mkComponentValue (r : Recipe) (depValues : Array Expr) : MetaM Expr := do
+  let env ← getEnv
+  let structName := r.provides.constName!
+  let fields := getStructureFields env structName
+  let mut values : Std.HashMap Name Expr := {}
+  for field in r.depNames, value in depValues do
+    values := values.insert field value
+  -- Diamond inheritance can put a default before its dependencies in the
+  -- constructor. Lean requests each parameter by name as it instantiates a default.
+  let mut pending := fields.filterMap fun field =>
+    (getEffectiveDefaultFnForField? env structName field).map (field, ·)
+  while !pending.isEmpty do
+    let mut deferred := #[]
+    for (field, defaultFn) in pending do
+      let value? ← instantiateStructDefaultValueFn? defaultFn none #[] fun name => do
+        if let some value := values[name]? then return some value
+        for subobject in fields do
+          let some parent := isSubobjectField? env structName subobject | continue
+          if (findField? env parent name).isSome then
+            let some value := values[subobject]? | return none
+            return some (← mkProjection value name)
+        return none
+      if let some (_, value) := value? then
+        values := values.insert field value
+      else
+        deferred := deferred.push (field, defaultFn)
+    if deferred.size == pending.size then
+      throwError "[lentil] could not resolve defaults for fields {deferred.map Prod.fst} of `{structName}`"
+    pending := deferred
+  pure <| mkAppN (mkConst r.decl) (fields.map fun field => values[field]!)
+
 private def mkRecipeValue (r : Recipe) (pass depValues : Array Expr) : MetaM Expr := do
   if r.component then
-    let env ← getEnv
-    let structName := r.provides.constName!
-    let fields := getStructureFields env structName
-    let mut values := #[]
-    let mut depIdx := 0
-    for field in fields do
-      if let some defaultFn := getDefaultFnForField? env structName field then
-        let value? ← instantiateStructDefaultValueFn? defaultFn none #[] fun name => do
-          let some index := fields.findIdx? (name == ·) | return none
-          return values[index]?
-        let some (_, value) := value?
-          | throwError "[lentil] could not instantiate the default for field `{field}`"
-        values := values.push value
-      else
-        values := values.push depValues[depIdx]!
-        depIdx := depIdx + 1
-    pure <| mkAppN (mkConst r.decl) values
+    mkComponentValue r depValues
   else
     -- Reinsert instances from left to right at their original binder positions.
     let mut args := depValues
-    for param in r.passThrough, value in pass do
-      args := args.insertIdx! param.position value
+    for position in r.passThrough, value in pass do
+      args := args.insertIdx! position value
     pure <| mkAppN (mkConst r.decl) args
 
 private def generatedName (stem : String) (decl : Name) : Name :=
@@ -194,13 +203,10 @@ private def generatedName (stem : String) (decl : Name) : Name :=
 private def generateInstance (origin : Name) (r : Recipe) (prio : Nat)
     (compileInstance := false) : MetaM Name := do
   let instName := generatedName "instBean" origin
-  let rec addPass (i : Nat) (passVals : Array Expr) (k : Array Expr → MetaM Expr) : MetaM Expr := do
-    if h : i < r.passThrough.size then
-      let ⟨_, n, ty⟩ := r.passThrough[i]
-      withLocalDecl n .instImplicit ty fun fv =>
-        withNewLocalInstance ty.getAppFn.constName! fv <| addPass (i + 1) (passVals.push fv) k
-    else k passVals
-  let _ ← addPass 0 #[] fun passVals => do
+  -- Open the original telescope so instances can refer to earlier instances,
+  -- even when explicit dependencies occur between them.
+  let _ ← forallTelescope (← getConstInfo r.decl).type fun params _ => do
+    let passVals := r.passThrough.map fun position => params[position]!
     let rec addDeps (i : Nat) (insts : Array Expr) (k : Array Expr → MetaM Expr) : MetaM Expr := do
       if h : i < r.deps.size then
         let ty := beanType r.deps[i]
@@ -219,6 +225,8 @@ private def generateInstance (origin : Name) (r : Recipe) (prio : Nat)
       let beanValue := mkApp2 (mkConst ``beanOfAction) r.provides action
       let value ← mkLambdaFVars (passVals ++ depInsts) beanValue
       let type ← mkForallFVars (passVals ++ depInsts) (beanType r.provides)
+      if type.hasFVar then
+        throwError "[lentil] instance parameters cannot depend on injected values"
       let declaration : Declaration := .defnDecl {
         name := instName, levelParams := [], type, value
         hints := .regular 0, safety := .safe
@@ -392,10 +400,15 @@ syntax (name := validateBeansCmd) "validate_beans" : command
 elab_rules : command
   | `(validate_beans) => discard planAll
 
+private def shortName (name : Name) : String :=
+  match name.eraseMacroScopes with
+  | .str _ s => s
+  | _ => "bean"
+
 private def fieldBase (info : BeanInfo) : Name :=
   Name.mkSimple <| match info.kind with
-    | .factory => info.source.getString!
-    | .component | .configuration _ => lowerFirst info.provides.constName!.getString!
+    | .factory => shortName info.source
+    | .component | .configuration _ => lowerFirst (shortName info.source)
 
 private def uniqueFieldNames (infos : Array BeanInfo) (reserved : NameSet) : Array Name := Id.run do
   let bases := infos.map fieldBase
@@ -415,8 +428,8 @@ private def uniqueFieldNames (infos : Array BeanInfo) (reserved : NameSet) : Arr
 
 private def reservedFields (ctx : Ident) (managed : Bool) : NameSet :=
   -- Builders and declarations Lean generates for the context structure.
-  let shortName := Name.mkSimple ctx.getId.eraseMacroScopes.getString!
-  let names := NameSet.ofList [shortName, `build, `mk, `rec, `recOn, `casesOn, `noConfusion,
+  let ctxName := Name.mkSimple (shortName ctx.getId)
+  let names := NameSet.ofList [ctxName, `build, `mk, `rec, `recOn, `casesOn, `noConfusion,
     `noConfusionType, `ctorIdx, `_sizeOf_1, `_sizeOf_inst]
   if managed then names.insert `tryBuild else names
 
@@ -438,7 +451,13 @@ elab_rules : term
 /-- Generate a singleton-sharing context structure and its `build` action. -/
 syntax (name := makeContextCmd) "make_context" ident : command
 
-/-- Generate a context whose build returns an owned Application. -/
+/-- Generate a context whose build returns an owned Application.
+Every provider returning a `Resource α` must supply independent ownership.
+Rollback cleans both ordinary and managed resources. A successful build
+transfers ordinary resources to the caller and keeps managed resources in
+the application. To share a handle, register it once as managed and inject
+its value `α`, or share the same `ResourceHooks.once` guards across providers.
+Never return the same unguarded handle from two providers. -/
 syntax (name := makeManagedContextCmd) "make_managed_context" ident : command
 
 private def elaborateContext (ctx : Ident) (managed : Bool) : CommandElabM Unit := do
@@ -475,10 +494,14 @@ private def elaborateContext (ctx : Ident) (managed : Bool) : CommandElabM Unit 
         let id := valueIds[i]!
         let app := apps[i]!
         let ty := types[i]!
-        if selected[i]!.managed then
-          let label := Syntax.mkStrLit selected[i]!.source.toString
-          body ← `(do let $id:ident : $ty ← Scope.acquire $scopeId $label $app; $body:term)
-        else if selected[i]!.effectful then body ← `(do let $id:ident : $ty ← $app:term; $body:term)
+        let info := selected[i]!
+        if info.managed || (managed && (← liftTermElabM <| whnf info.provides).isAppOf ``Resource) then
+          let acquire ← if info.managed then `(Scope.acquire) else `(Scope.Internal.acquireForRollback)
+          let label := Syntax.mkStrLit info.source.toString
+          let action ← if info.effectful then pure app else `(pure $app)
+          body ← `(do let $id:ident : $ty ← $acquire:term $scopeId $label $action
+                      $body:term)
+        else if info.effectful then body ← `(do let $id:ident : $ty ← $app:term; $body:term)
         else body ← `(do let $id:ident : $ty := $app:term; $body:term)
       -- Use the declaration's original namespace and preserve any macro scopes.
       let buildName := mkIdentFrom ctx (ctx.getId ++ `build)

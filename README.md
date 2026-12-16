@@ -117,20 +117,54 @@ def run : IO Unit := do
     context.listener.waitForShutdown
 ```
 
-The example resource types/methods are application-defined. Generated fields
-and `Has` access expose the underlying `T`, not `Resource T`. Plain recipes
-may depend on managed ones in this plan. Managed recipes deliberately have no
-`Bean` instance, and unmanaged plans reject a managed dependency closure.
+The example resource types and methods are application-defined. For a managed
+provider, generated fields and `Has` expose the underlying `T`. An ordinary
+provider returning `Resource T` exposes the whole handle. Plain recipes may
+depend on managed ones in this plan. Managed recipes have no `Bean` instance,
+and unmanaged plans reject a managed dependency closure.
 
-If separate imports register the same factory with `@[lentil]` and
-`@[lentil_managed]`, a managed context calls it once for each registration.
-The caller owns the ordinary `Resource T`. The scope owns the managed `T`.
+**Every provider returning a `Resource T` must supply independent ownership.**
+Never return the same unguarded handle from two providers. If separate imports
+register one factory with `@[lentil]` and `@[lentil_managed]`, a managed context
+calls it twice and registers both results, even when the values and hooks are
+identical. After a successful build the caller owns the ordinary `Resource T`
+and the application owns the managed acquisition. On failure both roll back.
+
+To share a resource, register it once with `@[lentil_managed]` and inject its
+value `T` into other providers. If several providers must return a cached
+handle, guard its hooks **once, before sharing it**.
+
+```lean
+def guardForCache (handle : Resource α) : IO (Resource α) := do
+  return { handle with hooks := ← handle.hooks.once }
+```
+
+All aliases must use the same guarded hooks. `ResourceHooks.once` runs each
+phase at most once. Concurrent callers wait for that phase and receive the
+same result, including failures. A failed guarded drain therefore stays failed
+on `resumeClose`. Use a single managed owner when a drain needs retries.
+Guarding cleanup does not extend a handle's lifetime beyond the first release.
+
+`ResourceHooks` has exactly three fields and supports `let ⟨q, d, r⟩ := hooks`.
+A managed provider using `{ ordinary.hooks with release := closeNew }` registers
+its own cleanup on rollback and normal close.
+
+To transfer an ordinary handle after a successful build, call
+`app.scope.tryAdopt "name" handle`. The result settles ownership atomically
+even if `close` races with adoption. On `true`, the scope owns cleanup. On
+`false`, you still own the handle and must release it. Each cleanup phase
+runs in **last-in, first-out (LIFO) order**, so the adopted handle's hooks run
+before those of earlier registrations. Only adopt handles with no existing
+managed dependents.
+If other managed resources need the handle, register its provider directly
+with `@[lentil_managed]` and inject its value.
 
 Construction is dependency-first and singleton-sharing. Failed construction
-rolls back all resources already registered, including when a subsequent plain
-recipe fails. Each resource-producing action must clean any partial acquisition
-if it throws before returning `Resource`. Cleanup runs **all quiesce hooks,
-then all drain hooks, then all release hooks**, in reverse construction order
+rolls back both ordinary `Resource T` values and managed resources in the same
+plan, including when a subsequent plain recipe fails. Each resource-producing
+action must clean its own partial acquisition if it throws before returning
+`Resource`. Cleanup runs **all quiesce hooks,
+then all drain hooks, then all release hooks**, in reverse registration order
 within every phase. Dependencies stay available through dependent drains.
 Every quiesce/drain hook is attempted even after failures. If any drain fails,
 all releases are withheld and the scope retains the hooks: a database must not
@@ -144,16 +178,19 @@ resource, phase, and error. `Application.use` preserves body/cleanup failures.
 Generated `AppContext.tryBuild` and the runtime `tryBuildManaged` return
 `Except BuildFailure (Application T)`. A failure retains its primary error,
 cleanup report, and scope for explicit recovery if rollback cannot drain.
+The build transfers ordinary resources to the caller only while the scope is
+open. If close wins that race, the build joins close and returns a failure.
 Use this checked API for recoverable startup. The throwing `.build` convenience
 is intended for process-fatal startup; its exception cannot return ownership.
 
-`Scope.close` is idempotent and joined: concurrent callers wait for one cleanup
-owner and receive the identical report, including errors. A close waits for an
-in-flight acquisition; acquisitions after closing starts fail without executing.
-Acquisition callbacks run under a scope mutex and must not re-enter their scope.
-Cleanup callbacks run outside the mutex but must not recursively close it.
-Hooks must terminate; this library intentionally cannot force a blocked resource
-to finish or claim it has drained after abandoning its task.
+`Scope.close` is idempotent. Concurrent callers wait for one cleanup owner and
+receive the same report, including errors. Closing rejects new acquisitions
+before their actions run and waits for all in-flight acquisitions to settle.
+If an action returns a resource during that wait, the acquisition fails and
+the scope includes its hooks in the same reverse-order cleanup as every other
+resource. A failed drain withholds every release until `resumeClose` succeeds.
+Acquisition and cleanup callbacks run outside the mutex. They must finish
+without waiting for their own scope to close.
 
 `Scope.spawn name action stop` retains a normal Lean IO task, invokes the
 cooperative stop action during quiesce, and joins the task during drain.
@@ -172,13 +209,28 @@ without the DI elaborator or transports. Optional `Lentil.Signals`
 The nonblocking `poll` returns `none` until a signal arrives, then returns the
 signal number, preferring SIGINT when both have arrived. Both libuv listeners
 stay active for repeat signals until the managed resource's release hook stops them.
+
+On POSIX, rollback and final release stop the watchers and restore saved signal
+dispositions, including inherited `SIG_IGN`, on Lean's libuv event loop. An
+external `Std.Async.Signal.Waiter` can start before or after Lentil. If an
+external watcher survives Lentil's final release, Lentil leaves it in place
+and discards the saved disposition for that signal. If a watcher is already
+active when Lentil acquires, Lentil cannot recover the preceding disposition.
+In either case libuv resets the signal to `SIG_DFL` when the last watcher stops.
+
+Acquire and release from ordinary IO because cleanup waits for the event loop.
+Coordinate SIGINT and SIGTERM through Lean's waiters while Lentil is active.
+Independent `sigaction` changes and other event loops do not share Lean's
+synchronization. POSIX delivery can still see `SIG_DFL` in the brief interval
+between libuv's reset and the system call that restores the saved disposition.
 SIGTERM delivery requires POSIX and is tested on Linux.
 
 Validation includes acquisition rollback, exact phased ordering, cleanup/body
 failure preservation, concurrent acquisition/close and repeated joined close,
 task failure/join tests, downstream generated contexts, and real process
-SIGINT/SIGTERM delivery. Run `lake build managed_test signal_fixture` in addition
-to the ordinary Lake developer checks.
+SIGINT/SIGTERM delivery. Run `lake build managed_test acquire_close_test signal_fixture`
+in addition to the ordinary Lake developer checks. Bazel runs the acquisition
+race with `LEAN_NUM_THREADS=1`.
 
 `Lentil.Cleanup` defines the command program interpreted by managed scopes.
 The interpreter constructs an erased execution certificate from hook outcomes.
@@ -266,10 +318,11 @@ require «lentil» from "../lentil"
 
 Annotate a definition to register its result type. Named explicit parameters
 are dependencies, and instance-implicit parameters continue to be resolved by
-Lean's typeclass system. `Bean.make`, `wire`, and context builders pass both
-kinds of arguments in their declared order. A bean of class type supplies
-explicit dependencies without shadowing the ambient instance. Instances
-already part of a bean's type stay fixed. For example, a `BEq Nat` bean
+Lean's typeclass system. A later instance parameter can depend on an earlier
+one, as in `[BEq Nat] [Ord Nat] [LawfulBEq Nat]`. `Bean.make`, `wire`, and
+context builders pass both kinds of arguments in their declared order. A bean
+of class type supplies explicit dependencies without shadowing the ambient
+instance. Instances already part of a bean's type stay fixed. A `BEq Nat` bean
 cannot change the equality used by a registered `Std.HashMap Nat Nat`.
 
 ```lean
@@ -280,7 +333,11 @@ cannot change the equality used by a registered `Std.HashMap Nat Nat`.
 
 Annotating a structure gives it class-like constructor behavior: fields
 without defaults are injected, while ordinary Lean defaults are evaluated for
-defaulted fields.
+defaulted fields. A default may refer to inherited fields of an injected parent
+structure. In a diamond, `Bean.make`, `wire`, and generated contexts use Lean's
+effective inherited defaults in dependency order, even when a default needs
+a field stored later in the constructor. If defaults form a cycle, the
+diagnostic lists the fields that could not be resolved.
 
 ```lean
 @[lentil]
@@ -327,7 +384,9 @@ not in generated singleton plans.
 - `Has Name T` instances for typed access with `Lentil.get`.
 
 Builders live in the context's namespace. When a macro introduces a context
-name, its builders and `Has` instances use the same hygienic name.
+name, its builders and `Has` instances use the same hygienic name. A provider
+introduced by a macro uses its source name without macro scopes for the context
+field, so a generated `hidden` provider is accessible as `context.hidden`.
 
 If a field name conflicts with the context's short name, a builder, a
 Lean-generated declaration, or an earlier field, Lentil adds a numeric suffix

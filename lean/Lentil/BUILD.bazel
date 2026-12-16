@@ -1,4 +1,5 @@
-load("@rules_lean//lean:defs.bzl", "lean_assurance_test", "lean_library")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_lean//lean:defs.bzl", "lean_assurance_test", "lean_library", "lean_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -25,11 +26,26 @@ lean_library(
     deps = [":cleanup"],
 )
 
+lean_test(
+    name = "acquire_close_test",
+    size = "small",
+    srcs = ["ManagedTest.lean"],
+    env = {"LEAN_NUM_THREADS": "1"},
+    strip_module_prefix = "lean",
+    deps = [":managed"],
+)
+
+cc_library(
+    name = "signal_actions",
+    srcs = ["signal_actions.c"],
+    visibility = ["//visibility:private"],
+)
+
 lean_library(
     name = "signals",
     srcs = ["Signals.lean"],
     strip_module_prefix = "lean",
-    deps = [":managed"],
+    deps = [":managed", ":signal_actions"],
 )
 
 lean_assurance_test(

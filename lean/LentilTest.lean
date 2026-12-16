@@ -32,7 +32,7 @@ private def wireWithOverride : IO (Nat × Bool × Bool) := do
   letI : BEq Nat := ⟨fun _ _ => true⟩
   wire (Nat × Bool × Bool)
 
-@[lentil] def build : Nat := 7
+@[lentil low] def build : Nat := 7
 make_context build_2
 make_managed_context MixedContext
 
@@ -93,6 +93,50 @@ end Demo
 #synth Has Demo.TestContext Service
 #synth Has Demo.TestContext FoobarConfig
 
+namespace GeneratedProvider
+macro "provide" : command => `(@[lentil] def hidden : Nat := 42)
+provide
+make_context Ctx
+end GeneratedProvider
+
+@[lentil high] def byEq [BEq Nat] [Ord Nat] [LawfulBEq Nat] : Nat := 1
+@[lentil] structure Base where x : Nat
+@[lentil] structure Child extends Base where y : Nat := x + 1
+
+namespace InheritedDefaults
+structure Base where x : Nat := 10
+structure Left extends Base where x := 20
+structure Right extends Base where
+  x := 30
+  doubled : Nat := 2 * x
+
+-- Lean stores Left as a parent and flattens Right.doubled into Joined.
+@[lentil] def left : Left := {}
+@[lentil] structure Joined extends Left, Right
+end InheritedDefaults
+
+namespace DefaultOrder
+structure Base where x : Nat
+structure Left extends Base
+structure Mid extends Base where z : Nat
+structure Right extends Base where
+  factor : Nat := 2
+  z : Nat := x * factor
+
+-- Mid puts z before factor in the constructor, but Right supplies its default.
+@[lentil] def input : Left := { x := 7 }
+@[lentil] structure Scaled extends Left, Mid, Right
+
+-- Right.z uses factor. Overriding factor to use z leaves only those two fields unresolved.
+/-- error: [lentil] could not resolve defaults for fields [z, factor] of `DefaultOrder.Cyclic` -/
+#guard_msgs in
+@[lentil] structure Cyclic extends Left, Mid, Right where
+  factor := z + 1
+  independent : Nat := 1
+end DefaultOrder
+
+make_context InheritedContext
+
 namespace Diamond
 
 structure Node (level : Nat) (right : Bool) where value : Nat
@@ -122,6 +166,23 @@ end Diamond
 
 def main : IO Unit := do
   let ctx ← Demo.TestContext.build
+  unless (← GeneratedProvider.Ctx.build).hidden == 42 do
+    throw <| IO.userError "a macro-generated provider lost its field name"
+  let inherited ← InheritedContext.build
+  unless inherited.byEq == 1 && (← Bean.make (α := Nat)) == 1 do
+    throw <| IO.userError "a dependent instance referred to the wrong binder"
+  unless inherited.child.y == 2 && (← Bean.make (α := Child)).y == 2 do
+    throw <| IO.userError "a structure default did not see its inherited field"
+  let expected : InheritedDefaults.Joined := {}
+  for actual in [← Bean.make (α := InheritedDefaults.Joined), ← wire InheritedDefaults.Joined,
+                 inherited.joined] do
+    unless actual.x == expected.x && actual.doubled == expected.doubled do
+      throw <| IO.userError "diamond inheritance changed Lean's effective field default"
+  let scaled : DefaultOrder.Scaled := { x := 7 }
+  for actual in [← Bean.make (α := DefaultOrder.Scaled), ← wire DefaultOrder.Scaled,
+                 inherited.scaled] do
+    unless actual.x == scaled.x && actual.factor == scaled.factor && actual.z == scaled.z do
+      throw <| IO.userError "an inherited default could not use a later constructor field"
   unless (← Bean.make (α := Nat × Nat)) == (1, 2) do
     throw <| IO.userError "Bean.make changed the order of dependency and instance arguments"
   unless (← wire (Nat × Nat)) == (1, 2) do

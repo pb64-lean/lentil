@@ -202,7 +202,7 @@ def tryLoadConfig (α : Type) [FromEnv α] [EnvPrefix α] :
   | .errors es => return .error es
 
 meta section Deriving
-open Lean Elab Command Term Meta PrettyPrinter
+open Lean Elab Command Term Meta
 
 /-- Convert a Lean field name to its environment-variable segment. -/
 def screamingSnake (s : String) : String := Id.run do
@@ -214,6 +214,18 @@ def screamingSnake (s : String) : String := Id.run do
     out := out.push c.toUpper
     prevLower := c.isLower || c.isDigit
   return out
+
+-- Lean's `_default` functions have no compiled code. Embed their elaborated
+-- bodies directly so explicit instances survive into the generated loader.
+local syntax "config_default% " ident ident : term
+
+elab_rules : term
+  | `(config_default% $fn:ident $field:ident) => do
+    let some (_, value) ← instantiateStructDefaultValueFn? fn.getId none #[] (fun _ => pure none)
+      | throwError
+          "`FromEnv`: the default for field `{field.getId}` refers to another field, \
+           which cannot be resolved before that field is read"
+    return value
 
 private def mkFromEnvInstance (declName : Name) : CommandElabM Bool := do
   let env ← getEnv
@@ -238,37 +250,15 @@ private def mkFromEnvInstance (declName : Name) : CommandElabM Bool := do
       pure true
     catch _ => pure false
   if alreadyDefined then return true
-  let ctorName := (getStructureCtor env declName).name
   let ty := mkCIdent declName
-  let ctor := mkCIdent ctorName
-  -- Structure defaults live in `T.field._default`, which is elaboration-time
-  -- only and has no compiled code, so it cannot be *referenced* by the instance
-  -- we are about to emit. Recover the underlying term instead and splice that.
-  let defaults : Array (Option Term) ← liftTermElabM do
-    forallTelescopeReducing (← getConstInfo ctorName).type fun args _ => do
-      let mut out := #[]
-      for i in [0 : fields.size] do
-        let f := fields[i]!
-        match getDefaultFnForField? env declName f with
-        | none => out := out.push none
-        | some d =>
-          let info ← getConstInfo d
-          unless ← isDefEq info.type (← inferType args[i]!) do
-            throwError
-              "`FromEnv`: the default for field `{f}` refers to another field, \
-               which cannot be resolved before that field is read"
-          let some val := info.value?
-            | throwError "`FromEnv`: cannot read the default value for field `{f}`"
-          out := out.push (some (← withOptions (·.setBool `pp.fullNames true) <| delab val))
-      return out
+  let ctor := mkCIdent (getStructureCtor env declName).name
   let mut stmts : Array (TSyntax ``Lean.Parser.Term.doSeqItem) := #[]
   let mut vals : Array Ident := #[]
-  for i in [0 : fields.size] do
-    let f := fields[i]!
+  for f in fields do
     let v := mkIdent (Name.mkSimple s!"__field_{f.getString!}")
     let key := Syntax.mkStrLit (screamingSnake f.getString!)
-    let dflt ← match defaults[i]! with
-      | some d => `(some $d)
+    let dflt ← match getDefaultFnForField? env declName f with
+      | some d => `(some (config_default% $(mkIdent d) $(mkIdent f)))
       | none => `(none)
     stmts := stmts.push <| ← `(Lean.Parser.Term.doSeqItem|
       let $v ← EnvConfig.EnvField.readDerived (pfx ++ $key) $dflt)

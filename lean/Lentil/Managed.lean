@@ -28,8 +28,29 @@ structure ResourceHooks where
   drain : IO Unit := pure ()
   release : IO Unit := pure ()
 
+private def onceHook (hook : IO Unit) : IO (IO Unit) := do
+  let started ← IO.mkRef false
+  let result ← IO.Promise.new
+  return do
+    unless ← started.swap true do
+      result.resolve (← hook.toBaseIO)
+    EIO.ofExcept (← IO.wait result.result!)
+
+/-- Run each phase at most once. Call this once per shared handle and give all
+aliases the returned hooks. Concurrent calls join the first call to that phase
+and observe the same outcome, including any error. In particular a failed
+guarded drain stays failed on `resumeClose`. Use a single managed provider for
+retryable drains. These guards do not extend the handle's lifetime. -/
+def ResourceHooks.once (hooks : ResourceHooks) : IO ResourceHooks := do
+  return ⟨← onceHook hooks.quiesce, ← onceHook hooks.drain, ← onceHook hooks.release⟩
+
 /-- An acquired value plus its ownership obligations. An acquisition action
-that throws before returning must clean its own partial acquisition. -/
+that throws before returning must clean its own partial acquisition.
+
+Every ordinary or managed provider returning a `Resource α` must convey
+independent ownership. Never return the same unguarded handle from two
+providers. To share a resource, register one managed provider and inject its
+value `α`, or explicitly guard shared cleanup with `ResourceHooks.once`. -/
 structure Resource (α : Type) where
   value : α
   hooks : ResourceHooks := {}
@@ -44,13 +65,23 @@ structure Health where
   lifecycle : Lifecycle
   deriving BEq, Repr
 
+private structure Registration where
+  name : String
+  hooks : ResourceHooks
+  rollbackOnly : Bool
+
 private structure ScopeState where
   lifecycle : Lifecycle := .starting
-  resources : Array (String × ResourceHooks) := #[]
+  resources : Array Registration := #[]
+  inFlight : Nat := 0
+  settled : Option (IO.Promise Unit) := none
   completion : Option (IO.Promise CloseReport) := none
 
-/-- Construction is serialized against close. No cleanup runs under the state
-mutex. Registration order must be dependency-first; generated contexts enforce it. -/
+private def ScopeState.isOpen (state : ScopeState) : Bool :=
+  state.lifecycle == .starting || state.lifecycle == .ready
+
+/-- The mutex protects state transitions only. Registration order must be
+dependency-first, as enforced by generated contexts. -/
 structure Scope where
   private mk ::
   private state : Std.Mutex ScopeState
@@ -67,25 +98,14 @@ def health (scope : Scope) : IO Health := scope.state.atomically do
 
 def markReady (scope : Scope) : IO Unit := scope.state.atomically do
   let state ← get
-  unless state.lifecycle == .starting || state.lifecycle == .ready do
+  unless state.isOpen do
     throw <| IO.userError "cannot mark a closing or closed scope ready"
   set { state with lifecycle := .ready }
 
-/-- Acquire and register atomically with respect to close. The action must not
-re-enter this scope. Close waits for in-progress acquisition to settle. -/
-def acquire (scope : Scope) (name : String) (action : IO (Resource α)) : IO α :=
-  scope.state.atomically do
-    let state ← get
-    unless state.lifecycle == .starting || state.lifecycle == .ready do
-      throw <| IO.userError s!"cannot acquire {name}: scope is closing or closed"
-    let resource ← action
-    set { state with resources := state.resources.push (name, resource.hooks) }
-    return resource.value
-
-private def clean (resources : Array (String × ResourceHooks)) (resume : Bool) : IO CloseReport := do
+private def clean (resources : Array Registration) (resume : Bool) : IO CloseReport := do
   let completed ← (Cleanup.program resources.toList resume).interpret fun action => do
     try
-      let hooks := action.resource.2
+      let hooks := action.resource.hooks
       match action.phase with
       | .quiesce => hooks.quiesce
       | .drain => hooks.drain
@@ -95,8 +115,59 @@ private def clean (resources : Array (String × ResourceHooks)) (resume : Bool) 
   let result := completed.val
   let failures := result.events.filterMap fun event =>
     event.error.map fun error =>
-      { resource := event.action.resource.1, phase := event.action.phase, error : CleanupFailure }
+      { resource := event.action.resource.name, phase := event.action.phase, error : CleanupFailure }
   return { failures := failures.toArray, releasesDeferred := result.releasesDeferred }
+
+private def finishAcquisition : Std.AtomicT ScopeState IO Unit := do
+  let state ← get
+  let inFlight := state.inFlight - 1
+  set { state with inFlight }
+  if inFlight == 0 then
+    if let some settled := state.settled then settled.resolve ()
+
+private def acquireImpl (scope : Scope) (name : String) (action : IO (Resource α))
+    (rollbackOnly : Bool) : IO (Resource α) := do
+  let rejected := IO.userError s!"cannot acquire {name}: scope is closing or closed"
+  scope.state.atomically do
+    let state ← get
+    unless state.isOpen do throw rejected
+    set { state with inFlight := state.inFlight + 1 }
+  let resource ← try action catch error =>
+    scope.state.atomically finishAcquisition
+    throw error
+  let entry : Registration := ⟨name, resource.hooks, rollbackOnly⟩
+  scope.state.atomically do
+    -- Our in-flight reservation keeps close from taking its cleanup snapshot
+    -- until this registration is visible, even if admission has stopped.
+    modify fun state => { state with resources := state.resources.push entry }
+    finishAcquisition
+    unless (← get).isOpen do throw rejected
+    return resource
+
+/-- Run the action outside the mutex and register every returned resource.
+If close wins the race to registration, leave the resource in the scope's
+cleanup order and fail the acquisition. Use `tryAdopt` for an existing handle,
+since rejection can also occur before the action runs. -/
+def acquire (scope : Scope) (name : String) (action : IO (Resource α)) : IO α := do
+  let resource ← scope.acquireImpl name action (rollbackOnly := false)
+  return resource.value
+
+/-- Atomically transfer an existing handle to an open scope. On `true` the
+scope owns cleanup. On `false` the caller retains ownership and must clean up.
+Each phase runs in reverse registration order, so no earlier registration
+may depend on this handle. -/
+def tryAdopt (scope : Scope) (name : String) (resource : Resource α) : IO Bool :=
+  scope.state.atomically do
+    unless (← get).isOpen do return false
+    let entry : Registration := ⟨name, resource.hooks, false⟩
+    modify fun state => { state with resources := state.resources.push entry }
+    return true
+
+/-- Keep an ordinary resource in construction order until a successful build
+transfers it to the caller. Used by generated managed contexts. -/
+def Internal.acquireForRollback (scope : Scope) (name : String) (action : IO (Resource α)) :
+    IO (Resource α) :=
+  scope.acquireImpl name action (rollbackOnly := true)
 
 private def closeImpl (scope : Scope) (resume : Bool) : IO CloseReport := do
   let (completion, owned) ← scope.state.atomically do
@@ -105,14 +176,17 @@ private def closeImpl (scope : Scope) (resume : Bool) : IO CloseReport := do
     if !retry then
       if let some completion := state.completion then return (completion, none)
     let completion ← IO.Promise.new
-    set { state with lifecycle := .closing, resources := #[], completion := some completion }
-    return (completion, some (state.resources, retry))
-  if let some (resources, retry) := owned then
+    let settled ← if state.inFlight == 0 then pure none else some <$> IO.Promise.new
+    set { state with lifecycle := .closing, settled, completion := some completion }
+    return (completion, some (settled, retry))
+  if let some (settled, retry) := owned then
+    if let some pending := settled then IO.wait pending.result!
+    let resources ← scope.state.atomically do return (← get).resources
     let report ← clean resources retry
     scope.state.atomically do modify fun state => {
       state with
       lifecycle := if report.releasesDeferred then .drainFailed else .closed
-      resources := if report.releasesDeferred then resources else #[] }
+      resources := if report.releasesDeferred then resources else #[], settled := none }
     completion.resolve report
     return report
   else
@@ -161,7 +235,13 @@ structure BuildFailure where
 def tryBuildManaged (build : Scope → IO α) : IO (Except BuildFailure (Application α)) := do
   let scope ← Scope.new
   try
-    return .ok ⟨← build scope, scope⟩
+    let value ← build scope
+    scope.state.atomically do
+      let state ← get
+      unless state.isOpen do
+        throw <| IO.userError "cannot finish managed build: scope is closing or closed"
+      set { state with resources := state.resources.filter (!·.rollbackOnly) }
+      return .ok ⟨value, scope⟩
   catch error =>
     return .error { error, cleanup := ← scope.close, scope }
 

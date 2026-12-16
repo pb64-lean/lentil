@@ -20,7 +20,10 @@ lean_binary(
     name = "signal_fixture",
     srcs = ["SignalFixture.lean"],
     strip_module_prefix = "lean",
-    deps = ["//:signals"],
+    deps = [
+        "//:signals",
+        "//lean:lentil",
+    ],
 )
 
 sh_test(

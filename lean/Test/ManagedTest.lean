@@ -26,12 +26,19 @@ private def emit (events : Events) (value : String) : IO Unit :=
   events.atomically do modify (·.push value)
 private def eventsOf (events : Events) : IO (Array String) := events.atomically get
 
+-- Exercise the public three-argument hook constructor across modules.
+private def trackedHooks (events : Events) (name : String) : ResourceHooks :=
+  ⟨emit events s!"{name}.quiesce", emit events s!"{name}.drain", emit events s!"{name}.release"⟩
+
+private def runHooks (hooks : ResourceHooks) : IO Unit := do
+  let ⟨q, d, r⟩ := hooks
+  q
+  d
+  r
+
 private def tracked (events : Events) (name : String) : IO (Resource String) := do
   emit events s!"{name}.acquire"
-  return { value := name, hooks := {
-    quiesce := emit events s!"{name}.quiesce"
-    drain := emit events s!"{name}.drain"
-    release := emit events s!"{name}.release" } }
+  return { value := name, hooks := trackedHooks events name }
 
 structure Database where name : String
 structure Endpoint where database : Database
@@ -56,8 +63,47 @@ end Demo
 #guard_msgs in
 def leaking : IO Endpoint := wire Endpoint
 
+-- Guard once before sharing. The ordinary provider runs first here.
+@[lentil] def ordinaryResource (ep : Endpoint) : IO (Resource String) := do
+  return { value := ep.database.name, hooks := ← (trackedHooks compositionEvents "ordinary").once }
+
+@[lentil_managed] def sharedResource (ordinary : Resource String) : IO (Resource String) :=
+  pure ordinary
+
+initialize ownershipEvents : Events ← Std.Mutex.new #[]
+initialize cache : IO.Ref (Option (Resource Bool)) ← IO.mkRef none
+
+-- The managed provider runs first here. Both lookups read the same guarded handle.
+private def readCache : IO (Resource Bool) := do
+  let some handle ← cache.get | throw <| IO.userError "empty resource cache"
+  return handle
+@[lentil_managed] def managedCached : IO (Resource Bool) := readCache
+@[lentil] def cached : IO (Resource Bool) := readCache
+
+@[lentil] def original : Resource (Option Unit) :=
+  { value := some (), hooks := { release := emit ownershipEvents "original" } }
+
+@[lentil_managed] def replacement (ordinary : Resource (Option Unit)) : IO (Resource (Option Unit)) := do
+  let closeNew := emit ownershipEvents "new"
+  return { ordinary with hooks := { ordinary.hooks with release := closeNew } }
+
+initialize permitEvents : Events ← Std.Mutex.new #[]
+private def giveBack : IO Unit := emit permitEvents "give"
+
+-- The compiler can hoist this closed literal even though every take needs a give.
+private def takePermit : IO (Resource Unit) := do
+  emit permitEvents "take"
+  return { value := (), hooks := { release := giveBack } }
+
+@[lentil] def ordinaryPermit : IO (Resource Unit) := takePermit
+@[lentil_managed] def managedPermit : IO (Resource Unit) := takePermit
+
+make_managed_context OwnershipContext
+
 structure Broken where value : Nat
-@[lentil] def broken (_db : Database) : IO Broken :=
+@[lentil] def broken (_ordinary : Resource String) (_shared : String)
+    (_cached : Bool) (_replacement : Option Unit) (_ordinaryPermit : Resource Unit)
+    (_managedPermit : Unit) : IO Broken :=
   throw <| IO.userError "plain dependent startup failed"
 make_managed_context BrokenContext
 
@@ -88,12 +134,55 @@ private def testComposition : IO Unit := do
   | .ok checked => (← checked.close).throwIfFailed
   | .error failure => throw failure.error
 
-private def testRollback : IO Unit := do
+private def resetResources : IO Unit := do
   compositionEvents.atomically (set (#[] : Array String))
+  ownershipEvents.atomically (set (#[] : Array String))
+  permitEvents.atomically (set (#[] : Array String))
+  cache.set (some { value := true, hooks := ← (trackedHooks ownershipEvents "cached").once })
+
+private def testOwnership : IO Unit := do
+  resetResources
+  let app ← OwnershipContext.build
+  let ordinary := app.value.ordinaryResource
+  check (app.value.sharedResource == ordinary.value) "managed alias lost its ordinary dependency"
+  check (app.value.managedCached && app.value.cached.value) "cached resource not shared"
+  (← app.close).throwIfFailed
+  check ((← eventsOf permitEvents) == #["take", "take", "give"]) "managed permit was not released"
+  runHooks app.value.ordinaryPermit.hooks
+  let both := #["take", "take", "give", "give"]
+  check ((← eventsOf permitEvents) == both) "ordinary permit was not transferred to the caller"
+  let shared := #["db.acquire", "endpoint.acquire",
+    "ordinary.quiesce", "endpoint.quiesce", "db.quiesce",
+    "ordinary.drain", "endpoint.drain", "db.drain",
+    "ordinary.release", "endpoint.release", "db.release"]
+  let cached := #["cached.quiesce", "cached.drain", "new", "cached.release"]
+  check ((← eventsOf compositionEvents) == shared) "managed alias did not run its hooks"
+  check ((← eventsOf ownershipEvents) == cached) "close lost cached or updated hooks"
+  runHooks ordinary.hooks
+  runHooks app.value.cached.hooks
+  runHooks app.value.original.hooks
+  (← app.close).throwIfFailed
+  check ((← eventsOf compositionEvents) == shared) "repeated shared cleanup"
+  check ((← eventsOf ownershipEvents) == cached.push "original")
+    "repeated cached cleanup or lost independent original"
+
+  resetResources
   expectFailure BrokenContext.build "plain dependent startup failed"
-  check ((← eventsOf compositionEvents) == #["db.acquire", "endpoint.acquire",
-    "endpoint.quiesce", "db.quiesce", "endpoint.drain", "db.drain",
-    "endpoint.release", "db.release"]) "generated plain-recipe failure rollback"
+  check ((← eventsOf permitEvents) == both) "rollback lost an independent permit"
+  check ((← eventsOf compositionEvents) == shared) "rollback must clean the alias exactly once"
+  check ((← eventsOf ownershipEvents) ==
+    #["cached.quiesce", "cached.drain", "new", "original", "cached.release"])
+    "rollback must clean the cached handle once and run both distinct releases"
+
+  resetResources
+  let app ← OwnershipContext.build
+  check (← app.scope.tryAdopt "ordinary permit" app.value.ordinaryPermit)
+    "open application refused the ordinary permit"
+  (← app.close).throwIfFailed
+  check ((← eventsOf permitEvents) == both) "adoption lost the transferred permit"
+  runHooks app.value.original.hooks
+
+private def testRollback : IO Unit := do
   let events ← Std.Mutex.new #[]
   expectFailure (buildManaged fun scope => do
     let _ ← scope.acquire "db" (tracked events "db")
@@ -144,22 +233,69 @@ private def testJoinedClose : IO Unit := do
   check ((← count.atomically get) == 1) "resume repeated quiesce"
   check ((← scope.close).failures.isEmpty) "successful recovery was not idempotent"
 
-private def testAcquireCloseRace : IO Unit := do
+private def testAcquireCloseRace (failed : String) : IO Unit := do
   let scope ← Scope.new
+  let events ← Std.Mutex.new #[]
+  let canDrain ← Std.Mutex.new false
+  let hooks := fun name => { trackedHooks events name with
+    drain := do
+      emit events s!"{name}.drain"
+      if name == failed && !(← canDrain.atomically get) then throw <| IO.userError "busy" }
+  let _ ← scope.acquire "db" (pure { value := (), hooks := hooks "db" })
   let entered ← IO.Promise.new
   let release ← IO.Promise.new
-  let cleaned ← Std.Mutex.new false
   let acquiring ← IO.asTask <| scope.acquire "slow" do
     entered.resolve ()
     IO.wait release.result!
-    return { value := 42, hooks := { release := cleaned.atomically (set true) } }
+    return { value := 42, hooks := hooks "slow" }
   IO.wait entered.result!
   let closing ← IO.asTask scope.close
+  while (← scope.health).lifecycle == .starting do IO.sleep 1
   check (!(← IO.hasFinished closing)) "close abandoned acquisition"
+  expectFailure (scope.acquire "late" (tracked events "late")) "cannot acquire late"
+  check (← eventsOf events).isEmpty "cleanup or new acquisition started before settlement"
   release.resolve ()
-  check ((← IO.ofExcept (← IO.wait acquiring)) == 42) "acquired value"
-  (← IO.ofExcept (← IO.wait closing)).throwIfFailed
-  check (← cleaned.atomically get) "close missed in-flight acquisition"
+  expectFailure (IO.ofExcept (← IO.wait acquiring)) "cannot acquire slow"
+  let report ← IO.ofExcept (← IO.wait closing)
+  check (report.releasesDeferred && report.failures == #[⟨failed, .drain, "busy"⟩])
+    "close lost a drain failure"
+  let first := #["slow.quiesce", "db.quiesce", "slow.drain", "db.drain"]
+  check ((← eventsOf events) == first) "a failed drain must withhold every release"
+  canDrain.atomically (set true)
+  (← scope.resumeClose).throwIfFailed
+  check ((← eventsOf events) == first ++ #["slow.drain", "db.drain", "slow.release", "db.release"])
+    "resume lost the rejected resource or repeated quiesce"
+
+private def testBuildCloseRace : IO Unit := do
+  let events ← Std.Mutex.new #[]
+  let quiescing ← IO.Promise.new
+  let returning ← IO.Promise.new
+  let resume ← IO.Promise.new
+  let building ← IO.asTask <| tryBuildManaged fun scope => do
+    let handle ← Scope.Internal.acquireForRollback scope "ordinary" do
+      return { value := (), hooks := { trackedHooks events "ordinary" with
+        quiesce := do
+          emit events "ordinary.quiesce"
+          quiescing.resolve ()
+          IO.wait resume.result! } }
+    let closing ← IO.asTask scope.close
+    IO.wait quiescing.result!
+    let late ← (Scope.Internal.acquireForRollback scope "late" (tracked events "late")).toBaseIO
+    returning.resolve closing
+    expectFailure (IO.ofExcept late) "cannot acquire late"
+    return handle
+  let closing ← IO.wait returning.result!
+  check (!(← IO.hasFinished closing)) "build did not overlap close"
+  resume.resolve ()
+  let .error failure ← IO.ofExcept (← IO.wait building)
+    | throw <| IO.userError "build handed out a closing application"
+  check (failure.error.toString.contains "cannot finish managed build") "unexpected build error"
+  let report ← IO.ofExcept (← IO.wait closing)
+  report.throwIfFailed
+  check (failure.cleanup == report) "build did not join close"
+  expectFailure (failure.scope.acquire "closed" (tracked events "closed")) "cannot acquire closed"
+  check ((← eventsOf events) == #["ordinary.quiesce", "ordinary.drain", "ordinary.release"])
+    "ownership transfer raced rollback"
 
 private def testTasks : IO Unit := do
   let scope ← Scope.new
@@ -260,13 +396,16 @@ private def testLargeScope : IO Unit := do
 
 def main : IO Unit := do
   testComposition
+  testOwnership
   testRollback
   testCheckedRecovery
   testDrainBarrier
   testLargeScope
   for _ in [:30] do
     testJoinedClose
-    testAcquireCloseRace
+    testAcquireCloseRace "slow"
+    testAcquireCloseRace "db"
+    testBuildCloseRace
     testTasks
   let app ← buildManaged fun _ => pure ()
   expectFailure (app.use fun _ => throw <| IO.userError "body failed" : IO Unit) "body failed"

@@ -120,9 +120,10 @@ the service uses that value. Setting only `APP_DATABASE_HOST` selects the
 supplied host and the child's default port of `5432`. Setting only
 `APP_DATABASE_PORT=bad` reports both the missing host and the invalid port.
 
-Structure defaults used by `FromEnv` must be self-contained. A default that
-refers to an earlier structure field is rejected because environment fields
-are validated applicatively rather than sequentially.
+`FromEnv` uses the elaborated Lean default, including explicit instance
+arguments. For example, `port : Nat := @default Nat ⟨8080⟩` yields `8080` when
+the key is absent. Defaults must be self-contained because the loader validates
+fields independently. A default that refers to an earlier field is rejected.
 
 ## Errors
 

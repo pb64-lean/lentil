@@ -15,11 +15,17 @@ structure FoobarConfig where
 
 instance : EnvPrefix FoobarConfig := ⟨"FOOBAR_"⟩
 
+structure ExplicitDefaultConfig where
+  port : Nat := @default Nat ⟨8080⟩
+  deriving FromEnv
+
 def testDefaultsAndPrefix : IO Unit := do
   let cfg ← loadConfig FoobarConfig
   expectEq cfg.qux "from-environment" "required string"
   expectEq cfg.baz 8 "first default"
   expectEq cfg.maxRetries 3 "camel-case default"
+  let explicit ← loadConfigWith ExplicitDefaultConfig "CONFIG_TEST_ABSENT_"
+  expectEq explicit.port 8080 "default preserves the explicit Inhabited instance"
 
 def testOverridesAndCustomPrefix : IO Unit := do
   let cfg ← loadConfigWith FoobarConfig "OVERRIDE_"
